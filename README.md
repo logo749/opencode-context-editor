@@ -1,0 +1,91 @@
+# opencode-context-editor
+
+OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，并可编辑——删除某轮对话让后续请求不再携带它、禁用工具、覆盖生成参数；同时在 HTTP 出口捕获最终线上请求体，做到"所见即所发"。
+
+> 目标版本：**OpenCode 2.4.3**（`@opencode/plugin@2.4.3`）。插件 API 处于 beta，其他版本不保证兼容。
+
+## 功能
+
+- **上下文面板（Context）**：按轮次列出当前会话发送视图，勾选/取消即剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具逐个开关；system 块全文查看；生成参数 JSON 编辑（temperature、maxTokens、topP 等及任意 provider 选项）。
+- **请求原文面板（Wire）**：捕获每次出站模型请求的最终 JSON body、URL、脱敏请求头，标注 wire 格式（Anthropic Messages / OpenAI Chat / OpenAI Responses）与无损校验结果，按 primary / compaction / title / generate 区分请求类型。
+- **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
+- **自愈**：compaction 后自动清空失效策略；写入时剔除已不存在的轮次键与工具名。
+
+## 工作原理
+
+```
+会话编排器装配上下文
+   │
+   ▼
+context 钩子 ──── 记录语义快照 → 应用策略（剔轮/禁工具/参数覆盖）
+   │                策略持久于 ctx.storage，每次 dispatch 从原始上下文重放（幂等）
+   ▼
+AI SDK 序列化为厂商 wire 格式
+   │
+   ▼
+http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → round-trip 无损校验 → 环形缓冲
+   │
+   ▼
+供应商 API
+```
+
+两条不变量：
+
+1. **声明式重放**：持久保存的是编辑规则而非修改结果，`最终请求 = f(原始上下文, 策略)`，f 为纯函数，tool loop 高频触发也不会累积漂移。
+2. **无损准入**：`encode(decode(body)) == body`（规范化 JSON 逐字节相等）才认定该请求可编辑；写回以原始 body 为基底只覆盖被触碰路径，未建模字段原样透传。v0.1 的 wire 层为只读观测，写回通道留给后续版本。
+
+## 安装
+
+方式一：从 GitHub 安装（仓库已含构建好的 GUI bundle）：
+
+```bash
+opencode plugin add github:logo749/opencode-context-editor
+```
+
+方式二：本地目录。克隆后在 `~/.config/opencode/opencode.json`（桌面端只读 `opencode.json(c)`，不读 `cli.json`）加入：
+
+```jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-context-editor"]
+}
+```
+
+重启 OpenCode Desktop，会话侧边栏出现 **上下文编辑器** 标签页。TUI 无 GUI 面板（server 侧策略与捕获仍然生效）。
+
+## 使用
+
+1. 发起一次模型调用后面板即有数据（面板捕获自钩子，插件加载前的历史请求不可见）。
+2. Context 页签勾选编辑，点 **应用** 生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
+3. Wire 页签点开任意一条请求查看最终 body；`无损` 徽标表示该请求通过了 round-trip 校验。
+4. **重置** 清空该会话全部策略。
+
+## 已知限制
+
+- OpenCode 2.4.3 的 `http.request` 钩子没有 `event.response`，**dry-run 不可用**（2.4.4 起开放，见 roadmap）。
+- wire 层编辑（headers、cache_control 断点、provider 私有字段）尚未开放，v0.1 只读。
+- 轮次键优先用消息 id，无 id 时退化为内容哈希；compaction 会重置策略。
+- token 数为字符估算，仅供相对比较，不是计费口径。
+- 快照存于内存环形缓冲（每会话 24 条），重启即清空，不落盘、不上传。
+
+## 开发
+
+```bash
+bun install
+bun test          # 25 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈
+bun run typecheck
+bun run build     # vite + @opencode/plugin/gui/vite 官方预设 → dist/gui-experimental.cjs
+bun run watch     # 改动即热重载所有窗口的 GUI
+```
+
+需求规格（EARS 格式，含实现状态）见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
+
+## Roadmap
+
+- wire 层补丁编辑 + lint 自动修复（孤儿工具块 / 角色交替 / cache 断点重排）
+- dry-run（≥2.4.4，`event.response` 直接应答）
+- 钩子链 provenance diff（标注每段 body 差异的来源插件）
+- 缓存失效成本预估（基于 usage.cache_read 反推）
+
+## License
+
+MIT

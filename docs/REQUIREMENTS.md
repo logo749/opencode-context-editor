@@ -1,0 +1,87 @@
+# 需求规格（EARS）
+
+句式：Ubiquitous 无条件 / WHEN 事件驱动 / WHILE 状态驱动 / IF-THEN 异常处理 / WHERE 可选特性。
+状态：✅ v0.1 已实现 · 🔜 规划中。目标运行环境 OpenCode 2.4.3。
+
+## 一、捕获与可视化（CAP）
+
+1. REQ-CAP-01【Ubiquitous】✅ 系统应通过 `session.hook("http.request")` 捕获每次发往模型供应商的出站请求，包括 URL、headers、完整 JSON body。
+2. REQ-CAP-02【WHEN】✅ 当捕获到出站请求时，系统应根据 URL 路径与 body 结构判定其 wire 格式（Anthropic Messages / OpenAI Chat Completions / OpenAI Responses），并解码为统一中间表示（IR）。
+3. REQ-CAP-03【IF-THEN】✅ 若请求格式无法识别，则系统应将该请求标记为 unknown，以原始 JSON 只读展示，不启用编辑。
+4. REQ-CAP-04【Ubiquitous】✅ 系统应完整可视化请求的四类内容：system 全部块、messages 全部轮次与 parts（文本/图片/tool_use/tool_result/reasoning）、tools（名称/描述/Schema）、params（temperature、max_tokens、tool_choice、thinking 等）。
+5. REQ-CAP-05【Ubiquitous】✅ 系统应为每个 system 块与每条轮次显示估算 token 数（字符估算，仅供相对比较）。
+6. REQ-CAP-06【WHEN】✅ 当请求体存在 IR 未建模字段时，系统应在原始 body 视图中完整展示，不得静默丢弃。
+
+## 二、无损保证（IR）
+
+7. REQ-IR-01【Ubiquitous】✅ 系统应保证 `encode(decode(body))` 与原始 body 的规范化 JSON 完全一致。
+8. REQ-IR-02【IF-THEN】✅ 若 round-trip 校验失败，则系统应将该请求标记为有损（lossy）并在 UI 显著标示。
+9. REQ-IR-03【Ubiquitous】✅ 系统应以原始 body 为写回基底，仅覆盖实际修改的路径，未触碰字段原样保留。
+10. REQ-IR-04【WHERE】✅ 在发布版本中，系统应附带覆盖三种 wire 格式的 round-trip 一致性测试且全部通过。
+
+## 三、语义编辑（SEM）
+
+11. REQ-SEM-01【WHEN】✅ 当用户删除某一历史轮次时，系统应以"该 user 消息至下一条 user 消息之前的全部消息"为最小删除单位，通过 `session.hook("context")` 在后续每次模型调用前剔除。
+12. REQ-SEM-02【IF-THEN】✅ 若用户尝试删除当前轮（最后一条 user 消息），则系统应拒绝该操作并在 UI 禁用该项。
+13. REQ-SEM-03【IF-THEN】✅ 若剔除后消息序列不含任何 user 消息，则系统应放弃本次过滤，按原始上下文发送。
+14. REQ-SEM-04【WHEN】✅ 当用户禁用工具或覆盖生成参数时，系统应在语义层应用修改，由 OpenCode 重新序列化。
+15. REQ-SEM-05【Ubiquitous】✅ 语义编辑应仅作用于发送视图，不得改写会话持久化历史；UI 应明示此边界。
+16. REQ-SEM-06【WHEN】🔜 当用户编辑消息 part（改文本/删图片/删 reasoning）时，系统应在语义层替换对应 message 对象。
+
+## 四、线上编辑（WIRE）
+
+17. REQ-WIRE-01【WHEN】🔜 当用户修改语义层无法表达的字段（cache_control 断点、prompt_cache_key、provider 私有字段、headers）时，系统应在 `http.request` 钩子中以 patch 形式应用。
+18. REQ-WIRE-02【Ubiquitous】✅ 编辑策略应为声明式规则，每次请求从原始上下文重放，禁止累积叠加（幂等性有单测覆盖）。
+19. REQ-WIRE-03【WHERE】🔜 在用户新增无执行器的工具时，系统应警示调用将失败，并可选注册 echo 影子工具。
+
+## 五、约束校验与自动修复（LINT）
+
+20. REQ-LINT-01【WHEN】✅（语义层）编辑提交时系统应校验：当前轮保护、user 消息存在性、轮次键与工具名有效性。
+21. REQ-LINT-02【WHEN】🔜（wire 层）当编辑产生可自动修复的违规（孤儿工具块/连续同角色/空块/断点超限）时，系统应自动修复并列出明细。
+22. REQ-LINT-03【IF-THEN】🔜 若存在不可自动修复的违规，则系统应阻止应用并定位到具体节点。
+
+## 六、Dry-run 与验证（DRY）
+
+23. REQ-DRY-01【WHERE】🔜 在 OpenCode ≥ 2.4.4 环境中，系统应提供 dry-run：设置 `event.response` 直接应答，不产生真实供应商调用。（2.4.3 无此字段）
+24. REQ-DRY-02【WHEN】🔜 当用户执行 dry-run 时，系统应展示编辑后的最终 body 及其与原始 body 的 diff。
+25. REQ-DRY-03【Ubiquitous】✅ 系统应保证语义视图与策略重放结果一致（同一纯函数），wire 捕获提供最终真值对照。
+
+## 七、来源追溯与 Diff（DIFF）
+
+26. REQ-DIFF-01【WHEN】🔜 当请求经过钩子链后，系统应对比进入本插件时的 body 快照与最终出站 body，按 JSON Patch 分段展示差异。
+27. REQ-DIFF-02【WHERE】🔜 在可获取其他插件修改信息时，系统应为每段差异标注来源。
+28. REQ-DIFF-03【IF-THEN】🔜 若差异来源无法判定，则应标注"未知来源"而非猜测归属。
+
+## 八、状态与持久化（STATE）
+
+29. REQ-STATE-01【Ubiquitous】✅ 编辑策略应存储于 server 侧 `ctx.storage`，以 sessionID 为作用域，多窗口共享。
+30. REQ-STATE-02【WHEN】✅ 当策略写入时，系统应校验引用的轮次键/工具名仍存在，剔除失效引用。
+31. REQ-STATE-03【WHEN】✅ 当会话发生 compaction 时，系统应清空该会话策略并广播变更。
+32. REQ-STATE-04【WHEN】✅ 当任一窗口修改策略时，系统应通过 RPC `changed` 事件使其他窗口刷新（400ms 节流）。
+
+## 九、界面（UI）
+
+33. REQ-UI-01【Ubiquitous】✅ 系统应以 GUI 侧边面板提供 Context / Wire 两个页签：轮次勾选、工具开关、system 全文、参数 JSON 编辑；wire 列表与 body 原文。
+34. REQ-UI-02【WHEN】✅ 当用户切换会话时，面板应响应式更新为新会话数据，不残留旧状态。
+35. REQ-UI-03【WHEN】✅ 当用户点击"应用"时策略才生效；禁止逐次勾选即时生效，以限制前缀缓存失效次数。
+36. REQ-UI-04【WHERE】🔜 在大屏场景下提供全屏 overlay 入口。
+
+## 十、安全与性能（SAFE）
+
+37. REQ-SAFE-01【IF-THEN】✅ 若任何钩子回调内部异常，系统应捕获记录后放行原始请求，绝不允许因插件故障导致模型调用失败。
+38. REQ-SAFE-02【Ubiquitous】✅ 系统应对展示与留存的 headers 脱敏（authorization / x-api-key / cookie 等掩码），快照与日志不得出现明文凭证。
+39. REQ-SAFE-03【WHILE】✅ 在钩子执行期间，策略读取应命中内存缓存（写入时预热），避免高频 tool loop 下的重复存储 IO。
+40. REQ-SAFE-04【Ubiquitous】✅ 请求快照应采用固定容量环形缓冲（每会话 24 条）存储于内存，不落盘、不上传；超过 4MB 的 body 不解析。
+
+## 十一、成本与缓存提示（COST）
+
+41. REQ-COST-01【WHEN】🔜 当编辑将改变请求前缀时，系统应基于最近响应的 cache_read token 数展示预计成本与首字延迟增量。
+
+## 十二、兼容性（COMPAT）
+
+42. REQ-COMPAT-01【Ubiquitous】✅ 系统应锁定 `@opencode/plugin@2.4.3` 精确版本，并在 README 声明兼容区间。
+43. REQ-COMPAT-02【IF-THEN】✅ 若运行时事件字段形状与预期不符，系统应安全放行并输出诊断日志，不得抛错中断请求。
+
+## 验收闸门
+
+任何版本回归必须先过：REQ-IR-01（round-trip 恒等）、REQ-SAFE-01（钩子永不抛错）、REQ-SEM-02/03（当前轮保护与 user 存在性保险丝）。
