@@ -1,0 +1,85 @@
+import { Rpc } from "@opencode/plugin/rpc"
+
+const obj = { type: "object" } as const
+const str = { type: "string" } as const
+
+const sessionInput = {
+  type: "object",
+  properties: { sessionID: str },
+  required: ["sessionID"],
+  additionalProperties: false,
+} as const
+
+export const ContextEditor = Rpc.define({
+  id: "context-editor",
+  methods: {
+    /** Everything the panel needs: policy, semantic turns/tools/system/options, wire capture list. */
+    getState: {
+      input: sessionInput,
+      output: {
+        type: "object",
+        properties: {
+          captured: { type: "boolean" },
+          policy: obj,
+          turns: { type: "array", items: obj },
+          tools: { type: "array", items: obj },
+          system: { type: "array", items: obj },
+          options: obj,
+          wire: { type: "array", items: obj },
+        },
+        required: ["captured", "policy", "turns", "tools", "system", "options", "wire"],
+      },
+    },
+    /** Replace the session policy. Server validates, heals stale keys, protects the current turn. */
+    setPolicy: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: str,
+          excludedTurns: { type: "array", items: str },
+          disabledTools: { type: "array", items: str },
+          options: obj,
+        },
+        required: ["sessionID", "excludedTurns", "disabledTools", "options"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { policy: obj },
+        required: ["policy"],
+      },
+    },
+    /** One captured wire request in full: redacted headers, raw body, IR summary. */
+    getWire: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, wireID: str },
+        required: ["sessionID", "wireID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { snapshot: obj },
+        required: ["snapshot"],
+      },
+      errors: {
+        not_found: {
+          type: "object",
+          properties: { wireID: str },
+          required: ["wireID"],
+          additionalProperties: false,
+        },
+      },
+    },
+  },
+  events: {
+    changed: {
+      schema: {
+        type: "object",
+        properties: { sessionID: str },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+    },
+  },
+})
