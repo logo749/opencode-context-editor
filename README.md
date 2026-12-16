@@ -36,19 +36,31 @@ http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → ro
 
 ## 安装
 
-方式一：从 GitHub 安装（仓库已含构建好的 GUI bundle）：
+> ⚠️ 已知 OpenCode 缺陷：`opencode plugin add github:...` 在部分构建（Bun 编译的二进制，含 Windows 桌面端）上对**任何**插件都会失败，报 `NpmInstallFailedError: git dep preparation failed`，伴随 `Unrecognized flag: --force/--cache/--prefer-offline ... in command opencode`。原因是 OpenCode 内置 npm 在准备 git 依赖时把 `process.execPath`（opencode 自身）当 npm 子进程调用，opencode 拒绝这些 npm 参数并非零退出。**这不是本插件的问题。** 请用下面的本地目录方式安装。
+
+方式一（推荐，可靠）：本地目录。仓库已含构建好的 GUI bundle，克隆后无需 build：
 
 ```bash
-opencode plugin add github:logo749/opencode-context-editor
+git clone https://github.com/logo749/opencode-context-editor.git
 ```
 
-方式二：本地目录。克隆后在 `~/.config/opencode/opencode.json`（桌面端只读 `opencode.json(c)`，不读 `cli.json`）加入：
+在全局配置 `~/.config/opencode/opencode.json(c)`（Windows 为 `%USERPROFILE%\.config\opencode\opencode.json(c)`；桌面端只读 `opencode.json(c)`，不读 `cli.json`）的 `plugins` 数组加入克隆目录的**绝对路径**：
 
 ```jsonc
 {
   "plugins": ["/absolute/path/to/opencode-context-editor"]
 }
 ```
+
+Windows 示例：`"plugins": ["C:\\Users\\<you>\\.config\\opencode\\plugins\\opencode-context-editor"]`。
+
+方式二：从 npm 安装（若已发布到 npm，registry 路径不走 git 准备，可避开上述缺陷）：
+
+```bash
+opencode plugin add opencode-context-editor
+```
+
+方式三（不推荐）：`opencode plugin add github:logo749/opencode-context-editor` —— 受上述 OpenCode 缺陷影响，多数构建会失败。
 
 重启 OpenCode Desktop，会话侧边栏出现 **上下文编辑器** 标签页。TUI 无 GUI 面板（server 侧策略与捕获仍然生效）。
 
