@@ -102,6 +102,14 @@
 56. REQ-NOTE-08【IF-THEN】✅ 若存在旧版单文件 `note.md` 且 `notes/default.md` 尚不存在，系统应在首次访问时将其迁移为 `notes/default.md`（即使 `notes/` 已含其它命名笔记）；若 default 已存在则不覆盖。
 57. REQ-NOTE-09【WHEN】✅ 当用户删除某份笔记时，系统应仅移除该文件并刷新列表与选中态，不影响其它笔记与总开关。
 
+## 十五、上下文构成可视化（VIS，magpie 风格）
+
+58. REQ-VIS-01【Ubiquitous】✅ 系统应按 magpie-context 的分层口径计算每次装配请求的 Token 构成：System / Tools / History（user+assistant 文本与 tool_use）/ Tool Results（tool-result 内容），四层之和等于该请求估算总量。
+59. REQ-VIS-02【WHEN】✅ 当面板刷新时，系统应展示最新请求的分层堆叠条与图例、对标模型物理上限的水位条（>60% 黄、>85% 红），以及最近 60 次请求的增长趋势柱；compaction 以 ✂ 标记、单轮增量 >15k 以 ⚡ 标记。
+60. REQ-VIS-03【WHEN】✅ 当用户点击趋势柱（非 compaction）时，系统应下钻展开对应请求详情；详情内每条消息显示 token 数、字符数与占本轮比例，并支持按 System/User/Assistant/Tool 角色筛选与单条复制。
+61. REQ-VIS-04【Ubiquitous】✅ 系统应给出「Token 消耗源 Top」排行（按工具名聚合 tool-result 注入量，取前 5）；模型上限未知时水位条隐藏、仅显示已用总量，不得编造上限。
+62. REQ-VIS-05【IF-THEN】✅ 若旧装配记录缺少构成字段，系统应在读取时按同一口径回算，保证趋势与堆叠条不因历史数据缺字段而空白。
+
 ## 验收闸门
 
 任何版本回归必须先过：REQ-IR-01（round-trip 恒等）、REQ-SAFE-01（钩子永不抛错）、REQ-SEM-02/03（当前轮保护与 user 存在性保险丝）。

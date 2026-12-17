@@ -9,6 +9,7 @@ OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，�
 - **单页面板，无页签**：顶部一个状态点 +「已捕获 N 次请求」；正文三个分区——「下次发送」（即将发出的上下文，内联编辑）、「请求历史」（逐行内联展开）、「诊断」（默认折叠）。静止时零按钮，只有勾选框与折叠箭头；仅当存在未提交编辑时才出现「应用修改 / 放弃」。
 - **内联编辑（下次发送）**：轮次勾选剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具芯片逐个开关；System 块、生成参数 JSON、会话笔记折叠查看与编辑；笔记输入防抖自动保存，无保存按钮。
 - **请求历史**：参考 prompt-logger 的磁盘 primary 架构，按时间倒序列出每次装配（context）与出站（http）请求，含 kind/model/消息数/字节数/截断标记；一个搜索框过滤；点开任一行内联展开完整 system/messages/tools/options（装配）或脱敏头+wire body（出站），一键复制 JSON，超大 body 先给 2MB 预览、可加载至 16MB。
+- **上下文构成可视化（magpie 风格）**：参考 magpie-context 的呈现——顶部「上下文构成」卡给出分层 Token 堆叠条与图例（System 紫 / Tools 蓝 / History 绿 / Tool Results 橙）、对标模型物理上限的水位条（绿/黄/红）、逐请求增长趋势柱（✂ 标记 compaction 突降、⚡ 标记单轮激增 >15k），点趋势柱即下钻到该请求详情；详情内消息逐条显示 token/字符/占本轮比例，支持 System/User/Assistant/Tool 角色筛选与单条复制；另附「Token 消耗源 Top」排行。数据全部来自本插件已捕获的装配/出站记录与 token 估算，不依赖外部日志解析。
 - **会话笔记（Note，多文件）**：参考 opencode-notes 并扩展为**每会话多份命名笔记**（`notes/<name>.md`，名字自取，缺省 `default`；旧版单文件 `note.md` 自动迁移）。开启自动注入后，每份非空笔记按名字排序作为尾部 system 块（`<session-note name="…">…</session-note>`）附加到每次模型请求（尾部追加，不破坏前缀缓存）；GUI 以芯片切换笔记、＋新建命名、输入防抖自动保存、文字链删除；AI 也可通过 `session_note` 工具 list/read/write/append/clear/delete 按名字编辑同一组笔记。
 - **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
 - **自愈**：compaction 后自动清空失效策略；写入时剔除已不存在的轮次键与工具名。
@@ -88,7 +89,7 @@ opencode plugin add opencode-context-editor
 
 ```bash
 bun install
-bun test          # 34 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / 多笔记注入与迁移
+bun test          # 37 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / 多笔记注入与迁移 / magpie 构成与上限
 bun run typecheck
 bun run build     # vite + @opencode/plugin/gui/vite 官方预设 → dist/gui-experimental.cjs
 bun run watch     # 改动即热重载所有窗口的 GUI
