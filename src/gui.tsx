@@ -73,6 +73,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const [error, setError] = createSignal("")
   const [logs, setLogs] = createSignal<any[]>([])
   const [debug, setDebug] = createSignal<any>(null)
+  const [copied, setCopied] = createSignal(false)
   let timer: ReturnType<typeof setTimeout> | undefined
   let loading = false
 
@@ -139,6 +140,41 @@ function StudioView(props: { session: PanelProps["session"] }) {
     const iv = setInterval(() => void fetchLogs(), 1500)
     onCleanup(() => clearInterval(iv))
   })
+
+  const logText = () => {
+    const d = debug()
+    const head = [
+      `${ctx.t("log.session")}: ${props.session.id}`,
+      d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
+    ].filter(Boolean)
+    const lines = [...logs()].reverse().map((l) =>
+      `${new Date(l.ts).toLocaleTimeString()} [${l.level}] ${l.event}${l.sessionID ? ` sid=${l.sessionID}` : ""}${l.detail ? ` — ${l.detail}` : ""}`)
+    return [...head, ...lines].join("\n")
+  }
+  const copyLog = async () => {
+    const text = logText()
+    const ok = () => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      ok()
+    } catch {
+      // Clipboard API can be unavailable in embedded webviews; fall back to execCommand.
+      const ta = document.createElement("textarea")
+      ta.value = text
+      ta.style.position = "fixed"
+      ta.style.opacity = "0"
+      document.body.appendChild(ta)
+      ta.select()
+      try {
+        document.execCommand("copy")
+        ok()
+      } catch {}
+      document.body.removeChild(ta)
+    }
+  }
 
   const toggleTurn = (t: Turn) => {
     if (t.current) return
@@ -318,6 +354,14 @@ function StudioView(props: { session: PanelProps["session"] }) {
             </div>
           )}
         </Show>
+        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+          <button style={btn} onClick={() => void copyLog()}>
+            {ctx.t("log.copy")}
+          </button>
+          <Show when={copied()}>
+            <span style={{ color: "#4caf7d" }}>{ctx.t("log.copied")}</span>
+          </Show>
+        </div>
         <Show when={logs().length} fallback={<div style={muted}>{ctx.t("log.empty")}</div>}>
           <div style={{ border, "border-radius": "6px", padding: "8px", "max-height": "520px", overflow: "auto", display: "flex", "flex-direction": "column", gap: "2px" }}>
             <For each={[...logs()].reverse()}>
@@ -346,6 +390,8 @@ export default Plugin.define({
       "log.session": "This panel's session id",
       "log.captured": "Sessions with captured context",
       "log.empty": "No log entries yet. Send a message, then check whether context.hook / http.hook appear here.",
+      "log.copy": "Copy log",
+      "log.copied": "Copied",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       refresh: "Refresh",
       apply: "Apply",
@@ -371,6 +417,8 @@ export default Plugin.define({
       "log.session": "本面板的会话 id",
       "log.captured": "已捕获上下文的会话",
       "log.empty": "暂无日志。发一条消息后，看这里是否出现 context.hook / http.hook。",
+      "log.copy": "复制日志",
+      "log.copied": "已复制",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       refresh: "刷新",
       apply: "应用",
