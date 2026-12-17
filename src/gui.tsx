@@ -130,6 +130,16 @@ function StudioView(props: { session: PanelProps["session"] }) {
     })
     onCleanup(unsubscribe)
   })
+  // Cross-process: hooks can fire in a different process than the one answering RPC,
+  // so no "changed" event reaches this panel; poll getState to pick up disk captures.
+  createEffect(() => {
+    void serverID()
+    void props.session.id
+    const t = setInterval(() => {
+      void load()
+    }, 2000)
+    onCleanup(() => clearInterval(t))
+  })
   onCleanup(() => {
     if (timer) clearTimeout(timer)
   })

@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { writeFileSync, mkdirSync } from "node:fs"
+import { writeFileSync, mkdirSync, appendFileSync, readFileSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ContextEditor } from "./rpc.js"
@@ -67,12 +67,7 @@ function redactHeaders(h: Headers): Record<string, string> {
 
 const wireID = () => `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 
-// Process-wide shared state. The desktop sidecar loads one plugin instance per
-// location (home + each project directory). Hooks fire in the instance of the
-// session's location, while an RPC call may be answered by a different instance;
-// per-setup closures would keep those captures invisible to each other. Sharing
-// state across instances of the same server process fixes that, and a shared
-// listener bus lets any instance's change reach every registration's events.
+// In-process shared state (multiple plugin instances of ONE server process).
 const shared = {
   policies: new Map<string, Policy>(),
   semantic: new Map<string, SemanticView>(),
@@ -83,11 +78,118 @@ const shared = {
   listeners: new Set<(sessionID: string) => void>(),
 }
 
-// Optional on-disk diagnostics for headless / no-GUI debugging: set CE_DEBUG_FILE
-// to a path and every log line also snapshots counts/captures/instances there.
-// Independently of that env var, we ALWAYS write a snapshot under the OS temp dir
-// (per instance + latest.json) so a desktop user can inspect whether hooks fire at
-// all, and in which process/location, without any configuration.
+// CROSS-PROCESS bus. Verified on a real desktop: the instance whose hooks fire
+// (session's project location) lives in a DIFFERENT process from the instance that
+// answers the GUI's RPC (home location). Module memory cannot bridge processes, so
+// captures / policies / logs / instances are ALSO persisted under a shared temp dir
+// that every process reads and writes. CE_SHARED_DIR overrides it (used by tests).
+const SHARED_DIR = process.env.CE_SHARED_DIR ?? join(tmpdir(), "opencode-context-editor")
+const CAP_DIR = join(SHARED_DIR, "captures")
+const POL_DIR = join(SHARED_DIR, "policy")
+const LOG_PATH = join(SHARED_DIR, "logs.jsonl")
+const INST_PATH = join(SHARED_DIR, "instances.jsonl")
+
+function ensureDirs() {
+  mkdirSync(CAP_DIR, { recursive: true })
+  mkdirSync(POL_DIR, { recursive: true })
+}
+function writeCapture(sid: string, instance: string, location: string) {
+  try {
+    ensureDirs()
+    writeFileSync(
+      join(CAP_DIR, `${sid}.json`),
+      JSON.stringify({ ts: Date.now(), instance, location, semantic: shared.semantic.get(sid) ?? null, wire: shared.wire.get(sid) ?? [] }),
+    )
+  } catch {}
+}
+function readCapture(sid: string): { semantic: SemanticView | null; wire: WireSnapshot[] } | null {
+  try {
+    return JSON.parse(readFileSync(join(CAP_DIR, `${sid}.json`), "utf8"))
+  } catch {
+    return null
+  }
+}
+function writePolicyFile(sid: string, p: Policy) {
+  try {
+    ensureDirs()
+    writeFileSync(join(POL_DIR, `${sid}.json`), JSON.stringify(p))
+  } catch {}
+}
+function readPolicyFile(sid: string): Policy | null {
+  try {
+    return JSON.parse(readFileSync(join(POL_DIR, `${sid}.json`), "utf8"))
+  } catch {
+    return null
+  }
+}
+function appendSharedLog(entry: LogEntry) {
+  try {
+    ensureDirs()
+    appendFileSync(LOG_PATH, JSON.stringify(entry) + "\n")
+  } catch {}
+}
+function readSharedLogs(): LogEntry[] {
+  try {
+    return readFileSync(LOG_PATH, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .slice(-LOG_CAP)
+      .map((l) => {
+        try {
+          return JSON.parse(l) as LogEntry
+        } catch {
+          return null
+        }
+      })
+      .filter((x): x is LogEntry => x !== null)
+  } catch {
+    return []
+  }
+}
+function appendSharedInstance(rec: { instance: string; location: string; appVersion: string; ts: number }) {
+  try {
+    ensureDirs()
+    appendFileSync(INST_PATH, JSON.stringify(rec) + "\n")
+  } catch {}
+}
+function readSharedInstances() {
+  try {
+    return readFileSync(INST_PATH, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .slice(-12)
+      .map((l) => {
+        try {
+          return JSON.parse(l)
+        } catch {
+          return null
+        }
+      })
+      .filter(Boolean)
+  } catch {
+    return []
+  }
+}
+function deriveCounts(logs: LogEntry[]) {
+  const c: Record<string, number> = { context: 0, "http.request": 0, compaction: 0 }
+  for (const l of logs) {
+    if (l.event === "context.enter") c.context++
+    else if (l.event === "http.enter") c["http.request"]++
+    else if (l.event === "compaction.hook") c.compaction++
+  }
+  return c
+}
+function capturedFromDisk(): string[] {
+  try {
+    return readdirSync(CAP_DIR).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5))
+  } catch {
+    return []
+  }
+}
+
+// Optional extra dump target + always-on per-instance snapshot for manual debugging.
 const DEBUG_FILE = process.env.CE_DEBUG_FILE
 let currentInstance = ""
 function dump() {
@@ -108,26 +210,23 @@ function dump() {
     } catch {}
   }
   try {
-    const dir = join(tmpdir(), "opencode-context-editor")
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, "latest.json"), payload)
-    if (currentInstance) writeFileSync(join(dir, `${currentInstance}.json`), payload)
+    mkdirSync(SHARED_DIR, { recursive: true })
+    writeFileSync(join(SHARED_DIR, "latest.json"), payload)
+    if (currentInstance) writeFileSync(join(SHARED_DIR, `${currentInstance}.json`), payload)
   } catch {}
 }
 
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
-    // Per-load identity + location. Per the GUI docs, ctx.client.rpc always targets
-    // the desktop app's OWN server, while context/http hooks fire on whichever server
-    // runs the session's agent loop. Exposing this identity lets the Log tab reveal a
-    // mismatch (RPC answered here, but hooks fire on a different server instance).
     const instance = Math.random().toString(36).slice(2, 8)
     currentInstance = instance
     const location = ctx.location?.directory ?? "?"
     const appVersion = ctx.app?.version ?? "?"
-    shared.instances.push({ instance, location, appVersion, ts: Date.now() })
+    const rec = { instance, location, appVersion, ts: Date.now() }
+    shared.instances.push(rec)
     while (shared.instances.length > 12) shared.instances.shift()
+    appendSharedInstance(rec)
     const policies = shared.policies
     const semantic = shared.semantic
     const wire = shared.wire
@@ -135,33 +234,32 @@ export default Plugin.define({
       for (const fn of shared.listeners) fn(sessionID)
     }
 
-    // Diagnostic log (process-wide ring buffer, all instances/sessions) + hook counters.
     const logs = shared.logs
     const hookCounts = shared.hookCounts
     const log = (level: LogEntry["level"], event: string, sessionID?: string, detail?: string) => {
-      // Omit undefined keys: the RPC output validator rejects non-JSON values
-      // (undefined) anywhere in the payload, e.g. logs[0].sessionID for "setup".
-      logs.push({
+      const entry: LogEntry = {
         ts: Date.now(),
         level,
         event,
         ...(sessionID !== undefined ? { sessionID } : {}),
         ...(detail !== undefined ? { detail } : {}),
-      })
+      }
+      logs.push(entry)
       while (logs.length > LOG_CAP) logs.shift()
+      appendSharedLog(entry)
       dump()
     }
 
     const storageKey = (sessionID: string) => `policy/${sessionID}`
-
-    // Drop undefined-valued keys so RPC output stays pure JSON.
     const cleanOptions = (o: Record<string, unknown>): Record<string, unknown> =>
       Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined))
 
     async function loadPolicy(sessionID: string): Promise<Policy> {
       const hit = policies.get(sessionID)
       if (hit) return hit
-      const stored = (await ctx.storage.get(storageKey(sessionID))) as Policy | undefined
+      // Disk first (cross-process truth), then per-server storage, then empty.
+      const disk = readPolicyFile(sessionID)
+      const stored = disk ?? ((await ctx.storage.get(storageKey(sessionID))) as Policy | undefined)
       const policy: Policy = stored && Array.isArray(stored.excludedTurns)
         ? {
             excludedTurns: stored.excludedTurns ?? [],
@@ -176,6 +274,7 @@ export default Plugin.define({
 
     async function savePolicy(sessionID: string, policy: Policy): Promise<void> {
       policies.set(sessionID, policy)
+      writePolicyFile(sessionID, policy)
       await ctx.storage.set(storageKey(sessionID), policy as never)
     }
 
@@ -186,7 +285,7 @@ export default Plugin.define({
       wire.set(sessionID, list)
     }
 
-    // --- Semantic layer: capture the full view, then apply the policy ---
+    // --- Semantic layer ---
     await ctx.session.hook("context", async (event) => {
       try {
         const sessionID = event.sessionID
@@ -211,6 +310,7 @@ export default Plugin.define({
           const result = applyPolicy(event as unknown as SemanticContext, policy)
           event.messages = result.messages as unknown as typeof event.messages
         }
+        writeCapture(sessionID, instance, location)
         void emitChanged(sessionID)
       } catch (err) {
         log("error", "context.error", event.sessionID, String(err))
@@ -218,7 +318,7 @@ export default Plugin.define({
       }
     })
 
-    // --- Wire layer: capture the exact outbound request (read-only truth) ---
+    // --- Wire layer ---
     await ctx.session.hook("http.request", async (event) => {
       try {
         const sessionID = event.sessionID
@@ -261,6 +361,7 @@ export default Plugin.define({
           },
         })
         log("info", "http.hook", sessionID, `kind=${event.kind} format=${format} lossless=${lossless} url=${url}`)
+        writeCapture(sessionID, instance, location)
         void emitChanged(sessionID)
       } catch (err) {
         log("error", "http.error", event.sessionID, String(err))
@@ -268,13 +369,14 @@ export default Plugin.define({
       }
     })
 
-    // --- Self-heal: compaction rewrites message ids, drop the stale policy ---
+    // --- Self-heal ---
     await ctx.session.hook("compaction", async (event) => {
       try {
         const sessionID = event.sessionID
         hookCounts.compaction++
         log("info", "compaction.hook", sessionID, "policy cleared")
         policies.delete(sessionID)
+        writePolicyFile(sessionID, emptyPolicy())
         await ctx.storage.remove(storageKey(sessionID))
         void emitChanged(sessionID)
       } catch (err) {
@@ -287,8 +389,19 @@ export default Plugin.define({
       getState: async (input) => {
         const { sessionID } = input as { sessionID: string }
         const policy = await loadPolicy(sessionID)
-        const view = semantic.get(sessionID)
-        const list = wire.get(sessionID) ?? []
+        let view = semantic.get(sessionID)
+        let list = wire.get(sessionID)
+        if (!view) {
+          // Cross-process: hydrate from the capture written by the hook-firing process.
+          const cap = readCapture(sessionID)
+          if (cap?.semantic) {
+            view = cap.semantic
+            semantic.set(sessionID, view)
+            if (cap.wire) wire.set(sessionID, cap.wire)
+            list = cap.wire ?? []
+          }
+        }
+        list = list ?? []
         log("info", "rpc.getState", sessionID, `captured=${view !== undefined} turns=${view?.turns.length ?? 0} wire=${list.length} capturedSessions=[${[...semantic.keys()].join(",")}]`)
         return {
           captured: view !== undefined,
@@ -318,7 +431,7 @@ export default Plugin.define({
           updatedAt: Date.now(),
         }
         log("info", "rpc.setPolicy", sessionID, `exclude=${excludedTurns.length} disable=${disabledTools.length} options=${Object.keys(options).length}`)
-        const view = semantic.get(sessionID)
+        const view = semantic.get(sessionID) ?? readCapture(sessionID)?.semantic ?? undefined
         if (view) {
           const currentKey = view.turns.find((t) => t.current)?.key
           policy = {
@@ -340,7 +453,8 @@ export default Plugin.define({
 
       getWire: async (input, context) => {
         const { sessionID, wireID: id } = input as { sessionID: string; wireID: string }
-        const snap = (wire.get(sessionID) ?? []).find((w) => w.id === id)
+        let snap = (wire.get(sessionID) ?? []).find((w) => w.id === id)
+        if (!snap) snap = (readCapture(sessionID)?.wire ?? []).find((w) => w.id === id)
         if (!snap) {
           log("warn", "rpc.getWire", sessionID, `not_found wireID=${id}`)
           return context.error("not_found", "Wire snapshot not found", { wireID: id })
@@ -350,24 +464,29 @@ export default Plugin.define({
       },
 
       getLogs: async () => {
+        const diskLogs = readSharedLogs()
+        const logsOut = diskLogs.length ? diskLogs : (logs as unknown as LogEntry[])
+        const diskInst = readSharedInstances()
+        const counts = diskLogs.length ? deriveCounts(diskLogs) : hookCounts
+        const caps = capturedFromDisk()
         return {
-          logs: logs as unknown as Record<string, unknown>[],
+          logs: logsOut as unknown as Record<string, unknown>[],
           debug: {
             pluginID: PLUGIN_ID,
             instance,
             location,
             appVersion,
-            instances: shared.instances,
-            hookCounts,
-            capturedSessions: [...semantic.keys()],
-            wireSessions: [...wire.keys()],
-            logCount: logs.length,
+            instances: diskInst.length ? diskInst : shared.instances,
+            hookCounts: counts,
+            capturedSessions: caps.length ? caps : [...semantic.keys()],
+            wireSessions: caps.length ? caps : [...wire.keys()],
+            logCount: logsOut.length,
           } as unknown as Record<string, unknown>,
         }
       },
     })
 
-    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}; instances=${shared.instances.length}`)
+    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}; instances=${shared.instances.length}; sharedDir=${SHARED_DIR}`)
 
     const notify = (sessionID: string) => void registration.events.emit("changed", { sessionID })
     shared.listeners.add(notify)
