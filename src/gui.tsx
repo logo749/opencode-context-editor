@@ -32,6 +32,25 @@ interface State {
 
 const border = "1px solid rgba(128,128,128,.3)"
 const muted = { opacity: "0.55" } as const
+
+// RPC/transport errors arrive as plain objects; String() would hide them as
+// "[object Object]". Surface type/code/message plus the full JSON so the real
+// cause is readable (and copyable) in the panel.
+function fmtErr(e: any): string {
+  if (e == null) return String(e)
+  if (typeof e === "string") return e
+  if (e instanceof Error) return e.message || String(e)
+  if (typeof e === "object") {
+    const head = [e.type, e.code, e.name, e.message].filter(Boolean).join(": ")
+    let json = ""
+    try {
+      const j = JSON.stringify(e)
+      if (j && j !== "{}") json = j
+    } catch {}
+    return [head, json].filter(Boolean).join(" ") || String(e)
+  }
+  return String(e)
+}
 const btn = {
   "font-size": "12px",
   padding: "3px 10px",
@@ -72,7 +91,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
       }
       setError("")
     } catch (e) {
-      setError(String(e))
+      setError(fmtErr(e))
     } finally {
       loading = false
     }
@@ -110,7 +129,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
       setLogs(r.logs)
       setDebug(r.debug)
     } catch (e) {
-      setError(String(e))
+      setError(fmtErr(e))
     }
   }
   // Poll the diagnostic log while the Log tab is open (independent of capture events).
@@ -140,7 +159,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
       setError("")
       await load()
     } catch (e) {
-      setError(String(e))
+      setError(fmtErr(e))
     }
   }
 
@@ -155,7 +174,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
       const r = (await api().getWire({ sessionID: props.session.id, wireID: id })) as any
       setWireDetail(r.snapshot)
     } catch (e) {
-      setError(String(e))
+      setError(fmtErr(e))
     }
   }
 
@@ -181,7 +200,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
 
       <div style={{ ...muted, "font-size": "11px" }}>{ctx.t("banner")}</div>
       <Show when={error()}>
-        <div style={{ color: "#e5534b", "white-space": "pre-wrap" }}>{error()}</div>
+        <div style={{ color: "#e5534b", "white-space": "pre-wrap", "word-break": "break-word", "font-family": "monospace", "font-size": "11px", border, "border-radius": "6px", padding: "6px", "max-height": "200px", overflow: "auto" }}>{error()}</div>
       </Show>
 
       <Show when={state()} fallback={<div style={muted}>{ctx.t("waiting")}</div>}>
