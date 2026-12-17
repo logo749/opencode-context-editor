@@ -9,6 +9,7 @@ OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，�
 - **请求列表（Requests，默认页）**：参考 prompt-logger 的磁盘 primary 架构，按时间倒序列出每次装配（context）与每次出站（http）请求，含 kind/model/消息数/字节数/截断标记；支持搜索与 kind 过滤；点开查看完整 system/messages/tools/options（装配）或脱敏头+wire body（出站），一键复制 JSON，超大 body 先给 2MB 预览、可加载至 16MB。
 - **上下文面板（Context）**：按轮次列出当前会话发送视图，勾选/取消即剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具逐个开关；system 块全文查看；生成参数 JSON 编辑（temperature、maxTokens、topP 等及任意 provider 选项）。
 - **请求原文面板（Wire）**：捕获每次出站模型请求的最终 JSON body、URL、脱敏请求头，标注 wire 格式（Anthropic Messages / OpenAI Chat / OpenAI Responses）与无损校验结果，按 primary / compaction / title / generate 区分请求类型。
+- **会话笔记（Note）**：参考 opencode-notes，每会话一份 Markdown 笔记存于仓库之外（`note.md`）。开启后作为**最后一个 system 块**（`<session-note>…</session-note>`）自动附加到每次模型请求（尾部追加，不破坏前缀缓存）；GUI 可编辑/保存/复制/开关，AI 也可通过 `session_note` 工具 read/write/append/clear 同一份笔记。
 - **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
 - **自愈**：compaction 后自动清空失效策略；写入时剔除已不存在的轮次键与工具名。
 
@@ -72,7 +73,8 @@ opencode plugin add opencode-context-editor
 1. 发起一次模型调用后面板即有数据（捕获自钩子并落盘，插件加载前的历史请求不可见）。
 2. **Requests** 页签浏览/搜索每次请求，点开看完整上下文或 wire body，复制 JSON；超大 body 点"加载完整"。
 3. **Edit** 页签勾选编辑，点 **应用** 生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
-4. **Log** 页签看钩子计数/实例/存储路径，定位"未捕获"问题；**重置** 清空该会话全部策略。
+4. **Note** 页签写/改本会话笔记，勾选"自动注入"后每次请求都会带上；AI 亦可用 `session_note` 工具编辑同一份笔记。
+5. **Log** 页签看钩子计数/实例/存储路径，定位"未捕获"问题；**重置** 清空该会话全部策略。
 
 ## 已知限制
 
@@ -86,7 +88,7 @@ opencode plugin add opencode-context-editor
 
 ```bash
 bun install
-bun test          # 25 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈
+bun test          # 30 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / note 注入
 bun run typecheck
 bun run build     # vite + @opencode/plugin/gui/vite 官方预设 → dist/gui-experimental.cjs
 bun run watch     # 改动即热重载所有窗口的 GUI
