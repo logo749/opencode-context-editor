@@ -146,6 +146,8 @@ function StudioView(props: { session: PanelProps["session"] }) {
     const head = [
       `${ctx.t("log.session")}: ${props.session.id}`,
       d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
+      d ? `${ctx.t("log.server")}: ${d.location} · v${d.appVersion} · inst=${d.instance}` : "",
+      d && d.hookCounts.context === 0 ? ctx.t("log.hint") : "",
     ].filter(Boolean)
     const lines = [...logs()].reverse().map((l) =>
       `${new Date(l.ts).toLocaleTimeString()} [${l.level}] ${l.event}${l.sessionID ? ` sid=${l.sessionID}` : ""}${l.detail ? ` — ${l.detail}` : ""}`)
@@ -354,6 +356,18 @@ function StudioView(props: { session: PanelProps["session"] }) {
             </div>
           )}
         </Show>
+        <Show when={debug()}>
+          {(d) => (
+            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>
+              {ctx.t("log.server")}: {d().location} · v{d().appVersion} · inst={d().instance}
+            </div>
+          )}
+        </Show>
+        <Show when={debug() && debug().hookCounts.context === 0}>
+          <div style={{ color: "#e5a534", "font-size": "11px", "white-space": "pre-wrap", border, "border-radius": "6px", padding: "6px" }}>
+            {ctx.t("log.hint")}
+          </div>
+        </Show>
         <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
           <button style={btn} onClick={() => void copyLog()}>
             {ctx.t("log.copy")}
@@ -392,6 +406,8 @@ export default Plugin.define({
       "log.empty": "No log entries yet. Send a message, then check whether context.hook / http.hook appear here.",
       "log.copy": "Copy log",
       "log.copied": "Copied",
+      "log.server": "Server answering this panel",
+      "log.hint": "No context hook has fired on this server. The panel's RPC always targets the desktop app's OWN server, but context/http hooks fire on the server running this session's agent loop. If this window is connected to a different/remote server, or that server lacks the plugin, hooks never fire here. Also note WebSocket-streaming providers bypass http hooks (wire stays empty) while context still captures.",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       refresh: "Refresh",
       apply: "Apply",
@@ -419,6 +435,8 @@ export default Plugin.define({
       "log.empty": "暂无日志。发一条消息后，看这里是否出现 context.hook / http.hook。",
       "log.copy": "复制日志",
       "log.copied": "已复制",
+      "log.server": "应答本面板的 server",
+      "log.hint": "该 server 上没有任何 context 钩子触发。面板的 RPC 固定指向桌面自带 server，而 context/http 钩子在跑本会话 agent 循环的 server 上触发。若本窗口连的是另一个/远程 server，或那个 server 没装本插件，钩子就不会在这里触发。另：走 WebSocket 流式的 provider 不经过 http 钩子（wire 会空），但 context 仍会捕获。",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       refresh: "刷新",
       apply: "应用",
