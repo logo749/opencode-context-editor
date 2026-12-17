@@ -45,13 +45,15 @@ const btn = {
 function StudioView(props: { session: PanelProps["session"] }) {
   const ctx = usePlugin()
   const [state, setState] = createSignal<State | undefined>()
-  const [tab, setTab] = createSignal<"context" | "wire">("context")
+  const [tab, setTab] = createSignal<"context" | "wire" | "log">("context")
   const [excluded, setExcluded] = createSignal<string[]>([])
   const [disabled, setDisabled] = createSignal<string[]>([])
   const [optionsText, setOptionsText] = createSignal("{}")
   const [dirty, setDirty] = createSignal(false)
   const [wireDetail, setWireDetail] = createSignal<any>()
   const [error, setError] = createSignal("")
+  const [logs, setLogs] = createSignal<any[]>([])
+  const [debug, setDebug] = createSignal<any>(null)
   let timer: ReturnType<typeof setTimeout> | undefined
   let loading = false
 
@@ -100,6 +102,23 @@ function StudioView(props: { session: PanelProps["session"] }) {
   onCleanup(() => {
     unsubscribe()
     if (timer) clearTimeout(timer)
+  })
+
+  const fetchLogs = async () => {
+    try {
+      const r = (await api().getLogs({})) as any
+      setLogs(r.logs)
+      setDebug(r.debug)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+  // Poll the diagnostic log while the Log tab is open (independent of capture events).
+  createEffect(() => {
+    if (tab() !== "log") return
+    void fetchLogs()
+    const iv = setInterval(() => void fetchLogs(), 1500)
+    onCleanup(() => clearInterval(iv))
   })
 
   const toggleTurn = (t: Turn) => {
@@ -152,7 +171,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
         <button style={{ ...btn, ...(tab() === "wire" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("wire")}>
           {ctx.t("tab.wire")}
         </button>
-        <button style={{ ...btn, "margin-left": "auto" }} onClick={() => void load()}>
+        <button style={{ ...btn, ...(tab() === "log" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("log")}>
+          {ctx.t("tab.log")}
+        </button>
+        <button style={{ ...btn, "margin-left": "auto" }} onClick={() => (tab() === "log" ? void fetchLogs() : void load())}>
           {ctx.t("refresh")}
         </button>
       </div>
@@ -265,6 +287,32 @@ function StudioView(props: { session: PanelProps["session"] }) {
           </>
         )}
       </Show>
+
+      <Show when={tab() === "log"}>
+        <div style={{ ...muted, "font-size": "11px" }}>
+          {ctx.t("log.session")}: {props.session.id}
+        </div>
+        <Show when={debug()}>
+          {(d) => (
+            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>
+              {ctx.t("log.captured")}: {d().capturedSessions.join(", ") || "(none)"} · hooks context={d().hookCounts.context} http={d().hookCounts["http.request"]} compaction={d().hookCounts.compaction}
+            </div>
+          )}
+        </Show>
+        <Show when={logs().length} fallback={<div style={muted}>{ctx.t("log.empty")}</div>}>
+          <div style={{ border, "border-radius": "6px", padding: "8px", "max-height": "520px", overflow: "auto", display: "flex", "flex-direction": "column", gap: "2px" }}>
+            <For each={[...logs()].reverse()}>
+              {(l) => (
+                <div style={{ "font-family": "monospace", "font-size": "11px", "white-space": "pre-wrap", "word-break": "break-word", color: l.level === "error" ? "#e5534b" : l.level === "warn" ? "#e5a534" : "inherit" }}>
+                  {new Date(l.ts).toLocaleTimeString()} [{l.level}] {l.event}
+                  {l.sessionID ? ` sid=${l.sessionID}` : ""}
+                  {l.detail ? ` — ${l.detail}` : ""}
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </Show>
     </div>
   )
 }
@@ -275,6 +323,10 @@ export default Plugin.define({
       "panel.title": "Context Editor",
       "tab.context": "Context",
       "tab.wire": "Wire",
+      "tab.log": "Log",
+      "log.session": "This panel's session id",
+      "log.captured": "Sessions with captured context",
+      "log.empty": "No log entries yet. Send a message, then check whether context.hook / http.hook appear here.",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       refresh: "Refresh",
       apply: "Apply",
@@ -296,6 +348,10 @@ export default Plugin.define({
       "panel.title": "上下文编辑器",
       "tab.context": "上下文",
       "tab.wire": "请求原文",
+      "tab.log": "日志",
+      "log.session": "本面板的会话 id",
+      "log.captured": "已捕获上下文的会话",
+      "log.empty": "暂无日志。发一条消息后，看这里是否出现 context.hook / http.hook。",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       refresh: "刷新",
       apply: "应用",
