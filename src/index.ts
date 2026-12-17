@@ -67,6 +67,13 @@ const wireID = () => `w_${Date.now().toString(36)}_${Math.random().toString(36).
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
+    // Per-load identity + location. Per the GUI docs, ctx.client.rpc always targets
+    // the desktop app's OWN server, while context/http hooks fire on whichever server
+    // runs the session's agent loop. Exposing this identity lets the Log tab reveal a
+    // mismatch (RPC answered here, but hooks fire on a different server instance).
+    const instance = Math.random().toString(36).slice(2, 8)
+    const location = ctx.location?.directory ?? "?"
+    const appVersion = ctx.app?.version ?? "?"
     const policies = new Map<string, Policy>()
     const semantic = new Map<string, SemanticView>()
     const wire = new Map<string, WireSnapshot[]>()
@@ -290,6 +297,9 @@ export default Plugin.define({
           logs: logs as unknown as Record<string, unknown>[],
           debug: {
             pluginID: PLUGIN_ID,
+            instance,
+            location,
+            appVersion,
             hookCounts,
             capturedSessions: [...semantic.keys()],
             wireSessions: [...wire.keys()],
@@ -299,7 +309,7 @@ export default Plugin.define({
       },
     })
 
-    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}`)
+    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}`)
 
     emitChanged = (sessionID) => void registration.events.emit("changed", { sessionID })
 
