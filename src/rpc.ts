@@ -27,8 +27,23 @@ export const ContextEditor = Rpc.define({
           options: obj,
           wire: { type: "array", items: obj },
           requests: { type: "array", items: obj },
+          note: obj,
         },
-        required: ["captured", "policy", "turns", "tools", "system", "options", "wire", "requests"],
+        required: ["captured", "policy", "turns", "tools", "system", "options", "wire", "requests", "note"],
+      },
+    },
+    /** Read/replace the per-session note and its auto-inject switch. */
+    setNote: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, text: str, enabled: { type: "boolean" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { note: obj },
+        required: ["note"],
       },
     },
     /** Replace the session policy. Server validates, heals stale keys, protects the current turn. */

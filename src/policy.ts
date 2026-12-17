@@ -13,6 +13,8 @@ export interface Policy {
   readonly disabledTools: readonly string[]
   /** Generation option overrides (temperature, maxTokens, ... and provider options). */
   readonly options: Readonly<Record<string, unknown>>
+  /** Whether the per-session note is auto-injected as the last system block. */
+  readonly noteEnabled: boolean
   readonly updatedAt: number
 }
 
@@ -20,8 +22,24 @@ export const emptyPolicy = (): Policy => ({
   excludedTurns: [],
   disabledTools: [],
   options: {},
+  noteEnabled: true,
   updatedAt: 0,
 })
+
+/** Marker wrapping the injected note so the model (and the user) can identify it. */
+export const NOTE_OPEN = "<session-note>"
+export const NOTE_CLOSE = "</session-note>"
+
+/**
+ * Append the session note as the LAST system block (appending at the tail keeps
+ * the preceding prefix byte-identical, so prefix caching is not invalidated).
+ * Pure: returns a new array; empty/whitespace note or disabled => unchanged.
+ */
+export function withNote<T extends { type: string; text: string }>(system: readonly T[], note: string, enabled: boolean): T[] {
+  if (!enabled || !note.trim()) return [...system]
+  const part = { type: "text", text: `${NOTE_OPEN}\n${note.trim()}\n${NOTE_CLOSE}` } as unknown as T
+  return [...system, part]
+}
 
 /** Minimal shape of a semantic message as the context hook sees it. */
 export interface SemanticMessage {
