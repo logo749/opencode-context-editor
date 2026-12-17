@@ -77,7 +77,12 @@ function StudioView(props: { session: PanelProps["session"] }) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let loading = false
 
-  const api = () => ctx.client.rpc(ContextEditor)
+  // RPC must target the server that runs THIS session's agent loop, not ctx.client
+  // (which is always the desktop sidecar). SessionRef.server carries that server's
+  // client; hooks fire there, so captures live there. Fall back to sidecar only if
+  // the session has no server ref yet.
+  const api = () => (props.session.server?.client ?? ctx.client).rpc(ContextEditor)
+  const serverID = () => props.session.server?.id ?? "sidecar"
 
   const load = async () => {
     if (loading) return
@@ -108,6 +113,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
 
   createEffect(() => {
     const id = props.session.id
+    void serverID()
     setState(undefined)
     setWireDetail(undefined)
     setDirty(false)
@@ -115,12 +121,16 @@ function StudioView(props: { session: PanelProps["session"] }) {
     void load()
   })
 
-  const unsubscribe = api().events.on("changed", (event) => {
-    const data = event.data as { sessionID?: string }
-    if (data?.sessionID === props.session.id) scheduleLoad()
+  // Re-subscribe whenever the routed session moves to another server instance.
+  createEffect(() => {
+    void serverID()
+    const unsubscribe = api().events.on("changed", (event) => {
+      const data = event.data as { sessionID?: string }
+      if (data?.sessionID === props.session.id) scheduleLoad()
+    })
+    onCleanup(unsubscribe)
   })
   onCleanup(() => {
-    unsubscribe()
     if (timer) clearTimeout(timer)
   })
 
@@ -145,6 +155,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
     const d = debug()
     const head = [
       `${ctx.t("log.session")}: ${props.session.id}`,
+      `${ctx.t("log.target")}: ${serverID()}${props.session.server?.builtin ? ` (${ctx.t("log.builtin")})` : ""}`,
       d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
       d ? `${ctx.t("log.server")}: ${d.location} · v${d.appVersion} · inst=${d.instance}` : "",
       d && d.hookCounts.context === 0 ? ctx.t("log.hint") : "",
@@ -349,6 +360,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
         <div style={{ ...muted, "font-size": "11px" }}>
           {ctx.t("log.session")}: {props.session.id}
         </div>
+        <div style={{ ...muted, "font-size": "11px" }}>
+          {ctx.t("log.target")}: {serverID()}
+          {props.session.server?.builtin ? ` (${ctx.t("log.builtin")})` : ""}
+        </div>
         <Show when={debug()}>
           {(d) => (
             <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>
@@ -407,7 +422,9 @@ export default Plugin.define({
       "log.copy": "Copy log",
       "log.copied": "Copied",
       "log.server": "Server answering this panel",
-      "log.hint": "No context hook has fired on this server. The panel's RPC always targets the desktop app's OWN server, but context/http hooks fire on the server running this session's agent loop. If this window is connected to a different/remote server, or that server lacks the plugin, hooks never fire here. Also note WebSocket-streaming providers bypass http hooks (wire stays empty) while context still captures.",
+      "log.target": "RPC target (this session's server)",
+      "log.builtin": "desktop sidecar",
+      "log.hint": "No context hook has fired on this session's server yet. The panel now sends RPC to the server that runs this session (shown above), not the desktop sidecar. If this stays 0 after sending a message, that server did not load the plugin (check its opencode.json plugins) or no model call has run since load. WebSocket-streaming providers bypass http hooks (wire stays empty) while context still captures.",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       refresh: "Refresh",
       apply: "Apply",
@@ -436,7 +453,9 @@ export default Plugin.define({
       "log.copy": "复制日志",
       "log.copied": "已复制",
       "log.server": "应答本面板的 server",
-      "log.hint": "该 server 上没有任何 context 钩子触发。面板的 RPC 固定指向桌面自带 server，而 context/http 钩子在跑本会话 agent 循环的 server 上触发。若本窗口连的是另一个/远程 server，或那个 server 没装本插件，钩子就不会在这里触发。另：走 WebSocket 流式的 provider 不经过 http 钩子（wire 会空），但 context 仍会捕获。",
+      "log.target": "RPC 目标（本会话所在 server）",
+      "log.builtin": "桌面自带",
+      "log.hint": "本会话所在 server 上还没有 context 钩子触发。面板现在把 RPC 发往跑本会话的 server（见上行），而非桌面自带 sidecar。若发消息后仍为 0，说明那个 server 没加载本插件（检查它的 opencode.json plugins），或加载后还没跑过模型调用。另：走 WebSocket 流式的 provider 不经过 http 钩子（wire 会空），但 context 仍会捕获。",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       refresh: "刷新",
       apply: "应用",
