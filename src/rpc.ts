@@ -27,16 +27,16 @@ export const ContextEditor = Rpc.define({
           options: obj,
           wire: { type: "array", items: obj },
           requests: { type: "array", items: obj },
-          note: obj,
+          notes: { type: "array", items: obj },
         },
-        required: ["captured", "policy", "turns", "tools", "system", "options", "wire", "requests", "note"],
+        required: ["captured", "policy", "turns", "tools", "system", "options", "wire", "requests", "notes"],
       },
     },
-    /** Read/replace the per-session note and its auto-inject switch. */
+    /** Read/replace one named per-session note; enabled toggles the master auto-inject switch. */
     setNote: {
       input: {
         type: "object",
-        properties: { sessionID: str, text: str, enabled: { type: "boolean" } },
+        properties: { sessionID: str, name: str, text: str, enabled: { type: "boolean" } },
         required: ["sessionID"],
         additionalProperties: false,
       },
@@ -44,6 +44,20 @@ export const ContextEditor = Rpc.define({
         type: "object",
         properties: { note: obj },
         required: ["note"],
+      },
+    },
+    /** Remove one named note file. */
+    deleteNote: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, name: str },
+        required: ["sessionID", "name"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
       },
     },
     /** Replace the session policy. Server validates, heals stale keys, protects the current turn. */

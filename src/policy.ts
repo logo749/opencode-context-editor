@@ -41,6 +41,23 @@ export function withNote<T extends { type: string; text: string }>(system: reado
   return [...system, part]
 }
 
+/**
+ * Append several named notes as trailing system blocks, in the given order
+ * (callers pass a stable sorted order). Each non-empty note becomes one block
+ * tagged with its name; empty notes and a disabled master switch add nothing.
+ */
+export function withNotes<T extends { type: string; text: string }>(
+  system: readonly T[],
+  entries: ReadonlyArray<{ name: string; text: string }>,
+  enabled: boolean,
+): T[] {
+  if (!enabled) return [...system]
+  const blocks = entries
+    .filter((e) => e.text.trim())
+    .map((e) => ({ type: "text", text: `<session-note name="${e.name}">\n${e.text.trim()}\n${NOTE_CLOSE}` }) as unknown as T)
+  return [...system, ...blocks]
+}
+
 /** Minimal shape of a semantic message as the context hook sees it. */
 export interface SemanticMessage {
   readonly id?: string

@@ -8,7 +8,7 @@
  * Root: %LOCALAPPDATA%\opencode\context-editor (per-user). CE_STORE_DIR overrides
  * for tests / non-Windows verification.
  */
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, renameSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { homedir } from "node:os"
 import { createHash } from "node:crypto"
@@ -161,25 +161,72 @@ export function writePolicy(sid: string, p: unknown) {
   writeFileSync(join(ensureSession(sid), "policy.json"), JSON.stringify(p))
 }
 
-// Per-session note: one plain Markdown file outside the repo (opencode-notes style).
-export function notePath(sid: string): string {
-  return join(sessionDir(sid), "note.md")
+// Per-session notes: multiple named Markdown files outside the repo
+// (opencode-notes style, extended to a notes/ directory). A legacy single
+// note.md is migrated to notes/default.md on first access.
+export const DEFAULT_NOTE = "default"
+export function safeNoteName(name: string): string {
+  const cleaned = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 64)
+  return cleaned.length > 0 ? cleaned : DEFAULT_NOTE
 }
-export function readNote(sid: string): string {
+export function notesDir(sid: string): string {
+  return join(sessionDir(sid), "notes")
+}
+export function notePath(sid: string, name: string = DEFAULT_NOTE): string {
+  return join(notesDir(sid), `${safeNoteName(name)}.md`)
+}
+function migrateLegacyNote(sid: string) {
+  const legacy = join(sessionDir(sid), "note.md")
+  const dir = notesDir(sid)
+  const target = join(dir, `${DEFAULT_NOTE}.md`)
+  // Migrate whenever the legacy file exists and no default note has claimed its
+  // place yet — even if notes/ already holds other named notes.
+  if (existsSync(legacy) && !existsSync(target)) {
+    mkdirSync(dir, { recursive: true })
+    try {
+      renameSync(legacy, target)
+    } catch {
+      /* leave legacy in place if rename fails */
+    }
+  }
+}
+export function listNotes(sid: string): Array<{ name: string; path: string }> {
+  migrateLegacyNote(sid)
   try {
-    return readFileSync(notePath(sid), "utf8")
+    return readdirSync(notesDir(sid))
+      .filter((f) => f.endsWith(".md"))
+      .map((f) => f.slice(0, -3))
+      .sort()
+      .map((name) => ({ name, path: join(notesDir(sid), `${name}.md`) }))
+  } catch {
+    return []
+  }
+}
+export function readNote(sid: string, name: string = DEFAULT_NOTE): string {
+  migrateLegacyNote(sid)
+  try {
+    return readFileSync(notePath(sid, name), "utf8")
   } catch {
     return ""
   }
 }
-export function writeNote(sid: string, text: string) {
-  writeFileSync(join(ensureSession(sid), "note.md"), text, "utf8")
+export function writeNote(sid: string, name: string, text: string) {
+  mkdirSync(notesDir(sid), { recursive: true })
+  writeFileSync(notePath(sid, name), text, "utf8")
 }
-export function appendNote(sid: string, line: string): string {
-  const cur = readNote(sid)
+export function appendNote(sid: string, name: string, line: string): string {
+  const cur = readNote(sid, name)
   const next = cur.length === 0 || cur.endsWith("\n") ? cur + line + "\n" : cur + "\n" + line + "\n"
-  writeNote(sid, next)
+  writeNote(sid, name, next)
   return next
+}
+export function deleteNote(sid: string, name: string): boolean {
+  try {
+    unlinkSync(notePath(sid, name))
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function appendLog(entry: unknown) {
