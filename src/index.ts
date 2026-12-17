@@ -127,6 +127,7 @@ export default Plugin.define({
       try {
         const sessionID = event.sessionID
         hookCounts.context++
+        log("info", "context.enter", sessionID)
         const policy = await loadPolicy(sessionID)
         const messages = event.messages as unknown as SemanticMessage[]
         log("info", "context.hook", sessionID, `agent=${event.agent} msgs=${messages.length} users=${messages.filter((m) => m.role === "user").length} tools=${Object.keys(event.tools).length}`)
@@ -158,6 +159,7 @@ export default Plugin.define({
       try {
         const sessionID = event.sessionID
         hookCounts["http.request"]++
+        log("info", "http.enter", sessionID, `kind=${event.kind} url=${event.request.url}`)
         const req = event.request
         const url = req.url
         let body: unknown = undefined
