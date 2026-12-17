@@ -54,14 +54,14 @@
 
 ## 八、状态与持久化（STATE）
 
-29. REQ-STATE-01【Ubiquitous】✅ 编辑策略应存储于 server 侧 `ctx.storage`，以 sessionID 为作用域，多窗口共享。
+29. REQ-STATE-01【Ubiquitous】✅ 编辑策略应存储于磁盘 policy.json 与 server 侧 `ctx.storage`（双写），以 sessionID 为作用域，跨进程/多窗口共享。
 30. REQ-STATE-02【WHEN】✅ 当策略写入时，系统应校验引用的轮次键/工具名仍存在，剔除失效引用。
 31. REQ-STATE-03【WHEN】✅ 当会话发生 compaction 时，系统应清空该会话策略并广播变更。
 32. REQ-STATE-04【WHEN】✅ 当任一窗口修改策略时，系统应通过 RPC `changed` 事件使其他窗口刷新（400ms 节流）。
 
 ## 九、界面（UI）
 
-33. REQ-UI-01【Ubiquitous】✅ 系统应以 GUI 侧边面板提供 Context / Wire 两个页签：轮次勾选、工具开关、system 全文、参数 JSON 编辑；wire 列表与 body 原文。
+33. REQ-UI-01【Ubiquitous】✅ 系统应以 GUI 侧边面板提供 Requests / Edit / Log 三个页签：Requests 为请求列表+详情（搜索、kind 过滤、复制 JSON、有界 body 预览/加载完整）；Edit 为轮次勾选、工具开关、system 全文、参数 JSON 编辑；Log 为诊断日志。
 34. REQ-UI-02【WHEN】✅ 当用户切换会话时，面板应响应式更新为新会话数据，不残留旧状态。
 35. REQ-UI-03【WHEN】✅ 当用户点击"应用"时策略才生效；禁止逐次勾选即时生效，以限制前缀缓存失效次数。
 36. REQ-UI-04【WHERE】🔜 在大屏场景下提供全屏 overlay 入口。
@@ -71,7 +71,7 @@
 37. REQ-SAFE-01【IF-THEN】✅ 若任何钩子回调内部异常，系统应捕获记录后放行原始请求，绝不允许因插件故障导致模型调用失败。
 38. REQ-SAFE-02【Ubiquitous】✅ 系统应对展示与留存的 headers 脱敏（authorization / x-api-key / cookie 等掩码），快照与日志不得出现明文凭证。
 39. REQ-SAFE-03【WHILE】✅ 在钩子执行期间，策略读取应命中内存缓存（写入时预热），避免高频 tool loop 下的重复存储 IO。
-40. REQ-SAFE-04【Ubiquitous】✅ 请求快照应采用固定容量环形缓冲（每会话 24 条）存储于内存，不落盘、不上传；超过 4MB 的 body 不解析。
+40. REQ-SAFE-04【Ubiquitous】✅ 请求记录应磁盘 primary 存储于 per-user 状态目录（Windows `%LOCALAPPDATA%\opencode\context-editor`），ndjson + 内容寻址 body blob + hash 去重；单 body 预览 2MB、完整读取 16MB、捕获上限 32MB，超限标记 truncated；不上传。
 
 ## 十一、成本与缓存提示（COST）
 
@@ -81,6 +81,14 @@
 
 42. REQ-COMPAT-01【Ubiquitous】✅ 系统应锁定 `@opencode/plugin@2.4.3` 精确版本，并在 README 声明兼容区间。
 43. REQ-COMPAT-02【IF-THEN】✅ 若运行时事件字段形状与预期不符，系统应安全放行并输出诊断日志，不得抛错中断请求。
+
+## 十三、跨进程与磁盘存储（XPROC）
+
+44. REQ-XPROC-01【Ubiquitous】✅ 系统应以磁盘为捕获/策略/日志的唯一事实源：钩子进程只 append，GUI/RPC 进程只读，使不同 server 进程间可见同一会话数据。
+45. REQ-XPROC-02【WHEN】✅ 当 RPC `getState/getWire/getRecord/getLogs` 被调用时，系统应从磁盘重建视图（最新 assembled 重建轮次/工具/system/options；body 按 hash 读 blob 并有界解压），不依赖本进程内存是否捕获过。
+46. REQ-XPROC-03【WHEN】✅ 当 `setPolicy` 被调用时，系统应同时写内存缓存、磁盘 policy.json 与 ctx.storage，使另一进程的钩子下次 dispatch 能读到策略。
+47. REQ-XPROC-04【WHILE】✅ 在 GUI 可见期间，系统应以 ≤2s 轮询 + `changed` 事件订阅刷新；隐藏时停止轮询。
+48. REQ-XPROC-05【IF-THEN】✅ 若 body 带 content-encoding（gzip/deflate/br），系统应在读取时解压并有界截断，返回 truncated/fullBytes/moreAvailable 供 UI 提示"加载完整"。
 
 ## 验收闸门
 

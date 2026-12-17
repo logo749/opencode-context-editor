@@ -6,6 +6,7 @@ OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，�
 
 ## 功能
 
+- **请求列表（Requests，默认页）**：参考 prompt-logger 的磁盘 primary 架构，按时间倒序列出每次装配（context）与每次出站（http）请求，含 kind/model/消息数/字节数/截断标记；支持搜索与 kind 过滤；点开查看完整 system/messages/tools/options（装配）或脱敏头+wire body（出站），一键复制 JSON，超大 body 先给 2MB 预览、可加载至 16MB。
 - **上下文面板（Context）**：按轮次列出当前会话发送视图，勾选/取消即剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具逐个开关；system 块全文查看；生成参数 JSON 编辑（temperature、maxTokens、topP 等及任意 provider 选项）。
 - **请求原文面板（Wire）**：捕获每次出站模型请求的最终 JSON body、URL、脱敏请求头，标注 wire 格式（Anthropic Messages / OpenAI Chat / OpenAI Responses）与无损校验结果，按 primary / compaction / title / generate 区分请求类型。
 - **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
@@ -18,12 +19,12 @@ OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，�
    │
    ▼
 context 钩子 ──── 记录语义快照 → 应用策略（剔轮/禁工具/参数覆盖）
-   │                策略持久于 ctx.storage，每次 dispatch 从原始上下文重放（幂等）
+   │                策略持久于磁盘 policy.json + ctx.storage，每次 dispatch 从原始上下文重放（幂等）
    ▼
 AI SDK 序列化为厂商 wire 格式
    │
    ▼
-http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → round-trip 无损校验 → 环形缓冲
+http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → round-trip 无损校验 → 磁盘 ndjson + body blob
    │
    ▼
 供应商 API
@@ -33,6 +34,8 @@ http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → ro
 
 1. **声明式重放**：持久保存的是编辑规则而非修改结果，`最终请求 = f(原始上下文, 策略)`，f 为纯函数，tool loop 高频触发也不会累积漂移。
 2. **无损准入**：`encode(decode(body)) == body`（规范化 JSON 逐字节相等）才认定该请求可编辑；写回以原始 body 为基底只覆盖被触碰路径，未建模字段原样透传。v0.1 的 wire 层为只读观测，写回通道留给后续版本。
+
+**跨进程（桌面端关键）**：OpenCode Desktop 的 GUI 运行在独立进程，其 RPC 固定打到桌面自带 sidecar；而跑会话 agent 循环、触发 context/http 钩子的可能是另一个 server 进程。内存共享跨不过进程边界，因此捕获/策略/日志一律以磁盘为唯一事实源：钩子进程 append ndjson+blob，GUI 进程经 RPC 读盘（2s 轮询 + 事件订阅），编辑写回 policy.json 供钩子进程下次 dispatch 读取。
 
 ## 安装
 
@@ -66,10 +69,10 @@ opencode plugin add opencode-context-editor
 
 ## 使用
 
-1. 发起一次模型调用后面板即有数据（面板捕获自钩子，插件加载前的历史请求不可见）。
-2. Context 页签勾选编辑，点 **应用** 生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
-3. Wire 页签点开任意一条请求查看最终 body；`无损` 徽标表示该请求通过了 round-trip 校验。
-4. **重置** 清空该会话全部策略。
+1. 发起一次模型调用后面板即有数据（捕获自钩子并落盘，插件加载前的历史请求不可见）。
+2. **Requests** 页签浏览/搜索每次请求，点开看完整上下文或 wire body，复制 JSON；超大 body 点"加载完整"。
+3. **Edit** 页签勾选编辑，点 **应用** 生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
+4. **Log** 页签看钩子计数/实例/存储路径，定位"未捕获"问题；**重置** 清空该会话全部策略。
 
 ## 已知限制
 
@@ -77,7 +80,7 @@ opencode plugin add opencode-context-editor
 - wire 层编辑（headers、cache_control 断点、provider 私有字段）尚未开放，v0.1 只读。
 - 轮次键优先用消息 id，无 id 时退化为内容哈希；compaction 会重置策略。
 - token 数为字符估算，仅供相对比较，不是计费口径。
-- 快照存于内存环形缓冲（每会话 24 条），重启即清空，不落盘、不上传。
+- 快照**磁盘 primary**：Windows 下存于 `%LOCALAPPDATA%\opencode\context-editor\`（per-user 目录，天然隔离），ndjson 记录 + 内容寻址 body blob + hash 去重；钩子进程只 append、GUI 进程只读，跨进程可见。重启不丢（保留策略可后续加 retention）。
 
 ## 开发
 
