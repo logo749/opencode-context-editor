@@ -13,7 +13,7 @@ interface State {
   system: Array<{ text: string; tokens: number }>
   options: Record<string, unknown>
   requests: RequestMeta[]
-  note: { text: string; enabled: boolean; bytes: number; path: string }
+  notes: Array<{ name: string; text: string; enabled: boolean; bytes: number; path: string }>
 }
 
 const border = "1px solid rgba(128,128,128,.3)"
@@ -52,6 +52,10 @@ const sectionTitle = { "font-weight": "600", "font-size": "12px", margin: "2px 0
 const card = { border, "border-radius": "8px", padding: "8px", display: "flex", "flex-direction": "column", gap: "6px" } as const
 const fmtBytes = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : n > 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`)
 const kindTone = (k: string) => (k === "context" ? "#4caf7d" : k === "http" ? "#5b9dd9" : k === "compaction" ? "#e5a534" : "#888")
+const noteChip = (active: boolean) => ({
+  ...btn, padding: "1px 8px", "border-radius": "10px", "font-size": "11px",
+  ...(active ? { background: "rgba(91,157,217,.25)", "border-color": "#5b9dd9" } : {}),
+})
 
 function StudioView(props: { session: PanelProps["session"] }) {
   const ctx = usePlugin()
@@ -66,7 +70,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const [copied, setCopied] = createSignal("")
   const [search, setSearch] = createSignal("")
   const [details, setDetails] = createSignal<Record<string, any>>({})
-  // Note: edited inline, auto-saved after a short debounce (no save button).
+  // Notes: several named files per session; edited inline, auto-saved (no save button).
+  const [selectedNote, setSelectedNote] = createSignal("")
+  const [newName, setNewName] = createSignal("")
+  const [creating, setCreating] = createSignal(false)
   const [noteText, setNoteText] = createSignal("")
   const [noteEnabled, setNoteEnabled] = createSignal(true)
   const [noteEditing, setNoteEditing] = createSignal(false)
@@ -89,9 +96,12 @@ function StudioView(props: { session: PanelProps["session"] }) {
         setDisabled([...s.policy.disabledTools])
         setOptionsText(JSON.stringify(s.policy.options ?? {}, null, 2))
       }
+      const names = (s.notes ?? []).map((n) => n.name)
+      if (!names.includes(selectedNote())) setSelectedNote(names[0] ?? "")
       if (!noteEditing()) {
-        setNoteText(s.note?.text ?? "")
-        setNoteEnabled(s.note?.enabled ?? true)
+        const cur = (s.notes ?? []).find((n) => n.name === selectedNote())
+        setNoteText(cur?.text ?? "")
+        setNoteEnabled(cur?.enabled ?? true)
       }
       setError("")
     } catch (e) {
@@ -102,7 +112,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
   }
   createEffect(() => {
     void props.session.id; void serverID()
-    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle")
+    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote("")
     if (noteTimer) { clearTimeout(noteTimer); noteTimer = undefined }
     void load()
   })
@@ -194,19 +204,50 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const onNoteInput = (text: string) => {
     setNoteText(text); setNoteEditing(true); setNoteSave("saving")
     const sid = props.session.id
+    const name = selectedNote()
     if (noteTimer) clearTimeout(noteTimer)
     noteTimer = setTimeout(async () => {
       noteTimer = undefined
       if (sid !== props.session.id) return
       try {
-        await api().setNote({ sessionID: sid, text })
+        await api().setNote({ sessionID: sid, name, text })
         setNoteSave("saved"); setNoteEditing(false); setError("")
       } catch (e) { setNoteSave("idle"); setNoteEditing(false); setError(fmtErr(e)) }
     }, 700)
   }
   const toggleNoteEnabled = (enabled: boolean) => {
     setNoteEnabled(enabled)
-    void api().setNote({ sessionID: props.session.id, enabled }).catch((e) => setError(fmtErr(e)))
+    void api().setNote({ sessionID: props.session.id, name: selectedNote(), enabled }).catch((e) => setError(fmtErr(e)))
+  }
+  const selectNote = async (name: string) => {
+    if (name === selectedNote()) return
+    // Flush any pending debounce to the OLD note before switching.
+    if (noteTimer) {
+      clearTimeout(noteTimer); noteTimer = undefined
+      try { await api().setNote({ sessionID: props.session.id, name: selectedNote(), text: noteText() }) } catch (e) { setError(fmtErr(e)) }
+    }
+    setSelectedNote(name); setNoteEditing(false); setNoteSave("idle")
+    const cur = (state()?.notes ?? []).find((n) => n.name === name)
+    setNoteText(cur?.text ?? ""); setNoteEnabled(cur?.enabled ?? true)
+  }
+  const createNote = async () => {
+    const name = newName().trim()
+    if (!name) return
+    try {
+      await api().setNote({ sessionID: props.session.id, name, text: "" })
+      setCreating(false); setNewName(""); setError("")
+      await load()
+      await selectNote(name)
+    } catch (e) { setError(fmtErr(e)) }
+  }
+  const removeNote = async () => {
+    const name = selectedNote()
+    if (!name) return
+    try {
+      await api().deleteNote({ sessionID: props.session.id, name })
+      setSelectedNote(""); setNoteEditing(false); setNoteSave("idle")
+      await load()
+    } catch (e) { setError(fmtErr(e)) }
   }
 
   const filteredRequests = () => {
@@ -292,15 +333,35 @@ function StudioView(props: { session: PanelProps["session"] }) {
                   style={{ "font-family": "monospace", "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
               </details>
               <details>
-                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("note.title")}{noteText().trim() ? "" : ` · ${ctx.t("note.emptytag")}`}</summary>
+                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("note.title")} · {(s().notes ?? []).length}</summary>
                 <label style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px" }}>
                   <input type="checkbox" checked={noteEnabled()} onChange={(e) => toggleNoteEnabled(e.currentTarget.checked)} />
                   <span>{ctx.t("note.enabled")}</span>
                   <span style={{ ...muted, "margin-left": "auto" }}>{noteSave() === "saving" ? ctx.t("note.saving") : noteSave() === "saved" ? ctx.t("note.autosaved") : ""}</span>
                 </label>
-                <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={5} placeholder={ctx.t("note.placeholder")}
-                  style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
-                <div style={{ ...muted, "font-size": "10px", "word-break": "break-all" }}>{noteText().length} chars · {s().note?.path ?? ""}</div>
+                <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin-top": "4px", "align-items": "center" }}>
+                  <For each={s().notes ?? []}>
+                    {(n) => (
+                      <button style={noteChip(n.name === selectedNote())} onClick={() => void selectNote(n.name)}>{n.name}</button>
+                    )}
+                  </For>
+                  <Show when={!creating()} fallback={
+                    <input value={newName()} onInput={(e) => setNewName(e.currentTarget.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") void createNote(); if (e.key === "Escape") { setCreating(false); setNewName("") } }}
+                      placeholder={ctx.t("note.namePlaceholder")} autofocus
+                      style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "10px", padding: "1px 8px", width: "120px" }} />
+                  }>
+                    <button style={noteChip(false)} onClick={() => setCreating(true)}>＋ {ctx.t("note.new")}</button>
+                  </Show>
+                </div>
+                <Show when={selectedNote()} fallback={<div style={{ ...muted, "margin-top": "4px" }}>{ctx.t("note.none")}</div>}>
+                  <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={5} placeholder={ctx.t("note.placeholder")}
+                    style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
+                  <div style={{ ...muted, "font-size": "10px", "word-break": "break-all", display: "flex", gap: "6px", "align-items": "center" }}>
+                    <span style={{ flex: "1" }}>{noteText().length} chars · {(s().notes ?? []).find((n) => n.name === selectedNote())?.path ?? ""}</span>
+                    <button style={linkBtn} onClick={() => void removeNote()}>{ctx.t("note.delete")}</button>
+                  </div>
+                </Show>
               </details>
               {/* Action bar appears only when there is something to commit. */}
               <Show when={dirty()}>
@@ -433,8 +494,9 @@ export default Plugin.define({
       empty: "No turns captured yet. Send a new message to trigger a model call.",
       waiting: "Waiting for a model call… send a message in this session to start capturing.",
       apply: "Apply", discard: "Discard", clear: "Clear all edits", unapplied: "unapplied changes",
-      "note.title": "Session note", "note.emptytag": "empty", "note.enabled": "Auto-inject into every request",
+      "note.title": "Session notes", "note.emptytag": "empty", "note.enabled": "Auto-inject into every request",
       "note.saving": "saving…", "note.autosaved": "auto-saved", "note.placeholder": "Write a note for this session…",
+      "note.new": "new", "note.namePlaceholder": "note name…", "note.delete": "delete", "note.none": "No notes yet. Create one with ＋ new.",
       "req.search": "Search model / kind / agent…", "req.empty": "No requests captured yet. Send a message to trigger a model call.",
       "req.truncated": "truncated", "req.loadfull": "Load full", "req.copy": "Copy", "req.copied": "Copied",
       "req.system": "System prompt", "req.messages": "Messages", "req.tools": "Tools", "req.options": "Options",
@@ -454,6 +516,7 @@ export default Plugin.define({
       apply: "应用修改", discard: "放弃", clear: "清空全部编辑", unapplied: "有未应用的修改",
       "note.title": "会话笔记", "note.emptytag": "空", "note.enabled": "自动注入每次请求",
       "note.saving": "保存中…", "note.autosaved": "已自动保存", "note.placeholder": "为当前会话写点笔记…",
+      "note.new": "新建", "note.namePlaceholder": "笔记名…", "note.delete": "删除", "note.none": "还没有笔记。点 ＋新建 创建一个。",
       "req.search": "搜索模型 / 类型 / agent…", "req.empty": "尚未捕获到请求。发送一条消息触发模型调用。",
       "req.truncated": "截断", "req.loadfull": "加载完整", "req.copy": "复制", "req.copied": "已复制",
       "req.system": "System 提示", "req.messages": "消息", "req.tools": "工具", "req.options": "参数",
