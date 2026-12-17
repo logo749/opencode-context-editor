@@ -8,6 +8,9 @@ import {
   applyPolicy,
   healPolicy,
   withNotes,
+  composeTokens,
+  contextLimit,
+  BLOAT_DELTA,
   type SemanticContext,
   type SemanticMessage,
 } from "./policy.js"
@@ -135,6 +138,7 @@ export default Plugin.define({
           messageHashes,
           bytes: JSON.stringify(messages).length + JSON.stringify(event.system).length,
           options: cleanOptions({ ...event.options }),
+          comp: composeTokens(event.system as any, messages, event.tools as any),
         })
         log("info", "context.hook", sessionID, `agent=${event.agent} msgs=${messages.length} tools=${Object.keys(event.tools).length}`)
         if (policy.excludedTurns.length || policy.disabledTools.length || Object.keys(policy.options).length) {
@@ -246,6 +250,32 @@ export default Plugin.define({
           return { requestID: r.requestID, at: r.at, type: r.type, kind: r.kind, model: "", agent: "", messages: 0, tools: 0, bytes: 0, body: false, truncated: false }
         })
         log("info", "rpc.getState", sessionID, `captured=${view !== undefined} turns=${view ? listTurns(view.messages, policy).length : 0} wire=${wire.length}`)
+        // magpie-style evolution: per-request layered composition + compaction/bloat markers.
+        let prevTotal = 0
+        const trend = reqs.slice(-60).map((r) => {
+          if (r.type === "compaction") {
+            prevTotal = 0
+            return { requestID: r.requestID, at: r.at, kind: "compaction", comp: null, bloat: false, compaction: true }
+          }
+          if (r.type !== "assembled") return null
+          const comp = r.comp ?? composeTokens(store.readSystem(sessionID, r.systemHash), store.readMessages(sessionID, r.messageHashes) as any, r.tools)
+          const bloat = prevTotal > 0 && comp.total - prevTotal > BLOAT_DELTA
+          prevTotal = comp.total
+          return { requestID: r.requestID, at: r.at, kind: r.kind, comp, bloat, compaction: false }
+        }).filter((x): x is NonNullable<typeof x> => x !== null)
+        const latestComp = [...trend].reverse().find((t) => t.comp)?.comp ?? null
+        const consumers = new Map<string, number>()
+        for (const m of view?.messages ?? []) {
+          for (const p of m.content) {
+            if (p.type === "tool-result") {
+              const name = String((p as any).name ?? (p as any).toolName ?? "tool")
+              consumers.set(name, (consumers.get(name) ?? 0) + Math.ceil(JSON.stringify(p).length / 4))
+            }
+          }
+        }
+        const topConsumers = [...consumers.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, tokens]) => ({ name, tokens }))
+        const model = view?.rec.model ?? ""
+        const limit = contextLimit(model)
         return {
           captured: view !== undefined,
           policy: policy as unknown as Record<string, unknown>,
@@ -259,6 +289,10 @@ export default Plugin.define({
             const text = store.readNote(sessionID, n.name)
             return { name: n.name, text, enabled: policy.noteEnabled, bytes: text.length, path: n.path }
           }) as unknown as Record<string, unknown>[],
+          trend: trend as unknown as Record<string, unknown>[],
+          composition: (latestComp ?? null) as unknown as Record<string, unknown>,
+          topConsumers: topConsumers as unknown as Record<string, unknown>[],
+          headroom: { model, limit: limit ?? null, used: latestComp?.total ?? 0 } as unknown as Record<string, unknown>,
         }
       },
 
