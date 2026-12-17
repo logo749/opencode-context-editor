@@ -14,6 +14,15 @@ import { decode, detectFormat, roundTripOk, estimateTokens, type WireFormat } fr
 const PLUGIN_ID = "context-editor"
 const WIRE_CAP = 24
 const BODY_LIMIT = 4 * 1024 * 1024
+const LOG_CAP = 200
+
+interface LogEntry {
+  readonly ts: number
+  readonly level: "info" | "warn" | "error"
+  readonly event: string
+  readonly sessionID?: string
+  readonly detail?: string
+}
 
 interface WireSnapshot {
   readonly id: string
@@ -63,6 +72,14 @@ export default Plugin.define({
     const wire = new Map<string, WireSnapshot[]>()
     let emitChanged: (sessionID: string) => void = () => {}
 
+    // Diagnostic log (global ring buffer, all sessions) + hook fire counters.
+    const logs: LogEntry[] = []
+    const hookCounts: Record<string, number> = { context: 0, "http.request": 0, compaction: 0 }
+    const log = (level: LogEntry["level"], event: string, sessionID?: string, detail?: string) => {
+      logs.push({ ts: Date.now(), level, event, sessionID, detail })
+      while (logs.length > LOG_CAP) logs.shift()
+    }
+
     const storageKey = (sessionID: string) => `policy/${sessionID}`
 
     async function loadPolicy(sessionID: string): Promise<Policy> {
@@ -97,8 +114,10 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       try {
         const sessionID = event.sessionID
+        hookCounts.context++
         const policy = await loadPolicy(sessionID)
         const messages = event.messages as unknown as SemanticMessage[]
+        log("info", "context.hook", sessionID, `agent=${event.agent} msgs=${messages.length} users=${messages.filter((m) => m.role === "user").length} tools=${Object.keys(event.tools).length}`)
 
         semantic.set(sessionID, {
           turns: listTurns(messages, policy),
@@ -117,6 +136,7 @@ export default Plugin.define({
         }
         void emitChanged(sessionID)
       } catch (err) {
+        log("error", "context.error", event.sessionID, String(err))
         console.error(`[${PLUGIN_ID}] context hook:`, err)
       }
     })
@@ -125,6 +145,7 @@ export default Plugin.define({
     await ctx.session.hook("http.request", async (event) => {
       try {
         const sessionID = event.sessionID
+        hookCounts["http.request"]++
         const req = event.request
         const url = req.url
         let body: unknown = undefined
@@ -161,8 +182,10 @@ export default Plugin.define({
             tokens,
           },
         })
+        log("info", "http.hook", sessionID, `kind=${event.kind} format=${format} lossless=${lossless} url=${url}`)
         void emitChanged(sessionID)
       } catch (err) {
+        log("error", "http.error", event.sessionID, String(err))
         console.error(`[${PLUGIN_ID}] http.request hook:`, err)
       }
     })
@@ -171,10 +194,13 @@ export default Plugin.define({
     await ctx.session.hook("compaction", async (event) => {
       try {
         const sessionID = event.sessionID
+        hookCounts.compaction++
+        log("info", "compaction.hook", sessionID, "policy cleared")
         policies.delete(sessionID)
         await ctx.storage.remove(storageKey(sessionID))
         void emitChanged(sessionID)
       } catch (err) {
+        log("error", "compaction.error", event.sessionID, String(err))
         console.error(`[${PLUGIN_ID}] compaction hook:`, err)
       }
     })
@@ -185,6 +211,7 @@ export default Plugin.define({
         const policy = await loadPolicy(sessionID)
         const view = semantic.get(sessionID)
         const list = wire.get(sessionID) ?? []
+        log("info", "rpc.getState", sessionID, `captured=${view !== undefined} turns=${view?.turns.length ?? 0} wire=${list.length} capturedSessions=[${[...semantic.keys()].join(",")}]`)
         return {
           captured: view !== undefined,
           policy: policy as unknown as Record<string, unknown>,
@@ -212,6 +239,7 @@ export default Plugin.define({
           options: { ...options },
           updatedAt: Date.now(),
         }
+        log("info", "rpc.setPolicy", sessionID, `exclude=${excludedTurns.length} disable=${disabledTools.length} options=${Object.keys(options).length}`)
         const view = semantic.get(sessionID)
         if (view) {
           const currentKey = view.turns.find((t) => t.current)?.key
@@ -235,10 +263,29 @@ export default Plugin.define({
       getWire: async (input, context) => {
         const { sessionID, wireID: id } = input as { sessionID: string; wireID: string }
         const snap = (wire.get(sessionID) ?? []).find((w) => w.id === id)
-        if (!snap) return context.error("not_found", "Wire snapshot not found", { wireID: id })
+        if (!snap) {
+          log("warn", "rpc.getWire", sessionID, `not_found wireID=${id}`)
+          return context.error("not_found", "Wire snapshot not found", { wireID: id })
+        }
+        log("info", "rpc.getWire", sessionID, `wireID=${id} format=${snap.format}`)
         return { snapshot: snap as unknown as Record<string, unknown> }
       },
+
+      getLogs: async () => {
+        return {
+          logs: logs as unknown as Record<string, unknown>[],
+          debug: {
+            pluginID: PLUGIN_ID,
+            hookCounts,
+            capturedSessions: [...semantic.keys()],
+            wireSessions: [...wire.keys()],
+            logCount: logs.length,
+          } as unknown as Record<string, unknown>,
+        }
+      },
     })
+
+    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}`)
 
     emitChanged = (sessionID) => void registration.events.emit("changed", { sessionID })
 

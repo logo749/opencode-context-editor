@@ -71,6 +71,15 @@ export const ContextEditor = Rpc.define({
         },
       },
     },
+    /** Live diagnostic log + capture debug snapshot, for locating capture issues in the panel. */
+    getLogs: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: {
+        type: "object",
+        properties: { logs: { type: "array", items: obj }, debug: obj },
+        required: ["logs", "debug"],
+      },
+    },
   },
   events: {
     changed: {
