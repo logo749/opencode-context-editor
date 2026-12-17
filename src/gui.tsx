@@ -320,7 +320,10 @@ export default Plugin.define({
       get title() {
         return ctx.t("panel.title")
       },
-      closable: "compact",
+      // Pinned: listed first without needing to be opened, so the panel is always
+      // visible in the side strip (a non-pinned tab stays hidden until opened via +).
+      pinned: true,
+      closable: false,
       fallback: true,
     }
     ctx.add(Panel, {
