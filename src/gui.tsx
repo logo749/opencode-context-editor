@@ -158,6 +158,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
       `${ctx.t("log.target")}: ${serverID()}${props.session.server?.builtin ? ` (${ctx.t("log.builtin")})` : ""}`,
       d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
       d ? `${ctx.t("log.server")}: ${d.location} · v${d.appVersion} · inst=${d.instance}` : "",
+      d ? `${ctx.t("log.instances")}: ${(d.instances ?? []).map((x: any) => `${x.location}@${x.instance}`).join(" | ") || "(none)"}` : "",
       d && d.hookCounts.context === 0 ? ctx.t("log.hint") : "",
     ].filter(Boolean)
     const lines = [...logs()].reverse().map((l) =>
@@ -378,6 +379,13 @@ function StudioView(props: { session: PanelProps["session"] }) {
             </div>
           )}
         </Show>
+        <Show when={debug()}>
+          {(d) => (
+            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>
+              {ctx.t("log.instances")}: {(d().instances ?? []).map((x: any) => `${x.location}@${x.instance}`).join(" | ") || "(none)"}
+            </div>
+          )}
+        </Show>
         <Show when={debug() && debug().hookCounts.context === 0}>
           <div style={{ color: "#e5a534", "font-size": "11px", "white-space": "pre-wrap", border, "border-radius": "6px", padding: "6px" }}>
             {ctx.t("log.hint")}
@@ -422,6 +430,7 @@ export default Plugin.define({
       "log.copy": "Copy log",
       "log.copied": "Copied",
       "log.server": "Server answering this panel",
+      "log.instances": "Loaded plugin instances (location@id)",
       "log.target": "RPC target (this session's server)",
       "log.builtin": "desktop sidecar",
       "log.hint": "No context hook has fired on this session's server yet. The panel now sends RPC to the server that runs this session (shown above), not the desktop sidecar. If this stays 0 after sending a message, that server did not load the plugin (check its opencode.json plugins) or no model call has run since load. WebSocket-streaming providers bypass http hooks (wire stays empty) while context still captures.",
@@ -453,6 +462,7 @@ export default Plugin.define({
       "log.copy": "复制日志",
       "log.copied": "已复制",
       "log.server": "应答本面板的 server",
+      "log.instances": "已加载的插件实例（location@id）",
       "log.target": "RPC 目标（本会话所在 server）",
       "log.builtin": "桌面自带",
       "log.hint": "本会话所在 server 上还没有 context 钩子触发。面板现在把 RPC 发往跑本会话的 server（见上行），而非桌面自带 sidecar。若发消息后仍为 0，说明那个 server 没加载本插件（检查它的 opencode.json plugins），或加载后还没跑过模型调用。另：走 WebSocket 流式的 provider 不经过 http 钩子（wire 会空），但 context 仍会捕获。",
