@@ -15,6 +15,7 @@ interface State {
   options: Record<string, unknown>
   wire: WireMeta[]
   requests: RequestMeta[]
+  note: { text: string; enabled: boolean; bytes: number; path: string }
 }
 
 const border = "1px solid rgba(128,128,128,.3)"
@@ -49,7 +50,7 @@ const fmtBytes = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(
 function StudioView(props: { session: PanelProps["session"] }) {
   const ctx = usePlugin()
   const [state, setState] = createSignal<State | undefined>()
-  const [tab, setTab] = createSignal<"requests" | "edit" | "log">("requests")
+  const [tab, setTab] = createSignal<"requests" | "note" | "edit" | "log">("requests")
   const [excluded, setExcluded] = createSignal<string[]>([])
   const [disabled, setDisabled] = createSignal<string[]>([])
   const [optionsText, setOptionsText] = createSignal("{}")
@@ -58,6 +59,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const [logs, setLogs] = createSignal<any[]>([])
   const [debug, setDebug] = createSignal<any>(null)
   const [copied, setCopied] = createSignal(false)
+  // Per-session note (auto-injected into every request; user- and AI-editable).
+  const [noteText, setNoteText] = createSignal("")
+  const [noteEnabled, setNoteEnabled] = createSignal(true)
+  const [noteDirty, setNoteDirty] = createSignal(false)
   // Requests view (modeled on opencode-prompt-logger): search + kind filter + detail.
   const [search, setSearch] = createSignal("")
   const [kindFilter, setKindFilter] = createSignal<"all" | "context" | "http" | "compaction">("all")
@@ -80,6 +85,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
         setExcluded([...s.policy.excludedTurns])
         setDisabled([...s.policy.disabledTools])
         setOptionsText(JSON.stringify(s.policy.options ?? {}, null, 2))
+      }
+      if (!noteDirty()) {
+        setNoteText(s.note?.text ?? "")
+        setNoteEnabled(s.note?.enabled ?? true)
       }
       setError("")
     } catch (e) {
@@ -216,6 +225,24 @@ function StudioView(props: { session: PanelProps["session"] }) {
       setDirty(false); setError(""); await load()
     } catch (e) { setError(fmtErr(e)) }
   }
+  const saveNote = async (enabled?: boolean) => {
+    try {
+      await api().setNote({ sessionID: props.session.id, text: noteText(), enabled: enabled ?? noteEnabled() })
+      setNoteDirty(false); setError(""); await load()
+    } catch (e) { setError(fmtErr(e)) }
+  }
+  const copyNote = async () => {
+    const text = noteText()
+    const ok = () => { setCopied(true); setTimeout(() => setCopied(false), 1500) }
+    try { await navigator.clipboard.writeText(text); ok() }
+    catch {
+      const ta = document.createElement("textarea")
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"
+      document.body.appendChild(ta); ta.select()
+      try { document.execCommand("copy"); ok() } catch {}
+      document.body.removeChild(ta)
+    }
+  }
   const reset = async () => {
     await api().setPolicy({ sessionID: props.session.id, excludedTurns: [], disabledTools: [], options: {} })
     setDirty(false); await load()
@@ -228,6 +255,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
     <div style={{ display: "flex", "flex-direction": "column", gap: "8px", padding: "10px", "font-size": "12px", height: "100%", overflow: "auto" }}>
       <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
         <button style={{ ...btn, ...(tab() === "requests" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("requests")}>{ctx.t("tab.requests")}</button>
+        <button style={{ ...btn, ...(tab() === "note" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("note")}>{ctx.t("tab.note")}</button>
         <button style={{ ...btn, ...(tab() === "edit" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("edit")}>{ctx.t("tab.edit")}</button>
         <button style={{ ...btn, ...(tab() === "log" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("log")}>{ctx.t("tab.log")}</button>
         <button style={{ ...btn, "margin-left": "auto" }} onClick={() => (tab() === "log" ? void fetchLogs() : void load())}>{ctx.t("refresh")}</button>
@@ -322,6 +350,28 @@ function StudioView(props: { session: PanelProps["session"] }) {
                   </div>
                 )}
               </Show>
+            </Show>
+
+            <Show when={tab() === "note"}>
+              <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                <label style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                  <input type="checkbox" checked={noteEnabled()} onChange={(e) => { setNoteEnabled(e.currentTarget.checked); void saveNote(e.currentTarget.checked) }} />
+                  <span>{ctx.t("note.enabled")}</span>
+                </label>
+                <button style={{ ...btn, ...(noteDirty() ? { "border-color": "#e5a534" } : {}) }} onClick={() => void saveNote()}>{ctx.t("note.save")}</button>
+                <button style={btn} onClick={() => void copyNote()}>{ctx.t("note.copy")}</button>
+                <Show when={copied()}><span style={{ color: "#4caf7d" }}>{ctx.t("note.copied")}</span></Show>
+                <Show when={noteDirty()}><span style={{ color: "#e5a534" }}>{ctx.t("unapplied")}</span></Show>
+              </div>
+              <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>{ctx.t("note.hint")}</div>
+              <textarea
+                value={noteText()}
+                onInput={(e) => { setNoteText(e.currentTarget.value); setNoteDirty(true) }}
+                rows={12}
+                placeholder={ctx.t("note.placeholder")}
+                style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "8px", "min-height": "180px" }}
+              />
+              <div style={{ ...muted, "font-size": "11px", "word-break": "break-all" }}>{noteText().length} chars · {s().note?.path ?? ""}</div>
             </Show>
 
             <Show when={tab() === "edit"}>
@@ -419,7 +469,10 @@ export default Plugin.define({
   i18n: {
     en: {
       "panel.title": "Context Editor",
-      "tab.requests": "Requests", "tab.edit": "Edit", "tab.log": "Log",
+      "tab.requests": "Requests", "tab.edit": "Edit", "tab.log": "Log", "tab.note": "Note",
+      "note.enabled": "Auto-inject into every request", "note.save": "Save note", "note.copy": "Copy", "note.copied": "Copied",
+      "note.hint": "One Markdown note per session, stored outside your repo. While enabled it is appended as the LAST system block (<session-note>…</session-note>) of every model request; the AI can also edit it via the session_note tool.",
+      "note.placeholder": "Write a note for this session…",
       "req.search": "Search model / kind / agent…", "req.all": "all",
       "req.empty": "No requests captured yet. Send a message to trigger a model call.",
       "req.body": "body", "req.truncated": "truncated", "req.loadfull": "Load complete entry",
@@ -440,7 +493,10 @@ export default Plugin.define({
     },
     zh: {
       "panel.title": "上下文编辑器",
-      "tab.requests": "请求", "tab.edit": "编辑", "tab.log": "日志",
+      "tab.requests": "请求", "tab.edit": "编辑", "tab.log": "日志", "tab.note": "笔记",
+      "note.enabled": "自动注入每次请求", "note.save": "保存笔记", "note.copy": "复制", "note.copied": "已复制",
+      "note.hint": "每会话一份 Markdown 笔记，存于仓库之外。开启后作为最后一个 system 块（<session-note>…</session-note>）附加到每次模型请求；AI 也可通过 session_note 工具编辑它。",
+      "note.placeholder": "为当前会话写点笔记…",
       "req.search": "搜索模型 / 类型 / agent…", "req.all": "全部",
       "req.empty": "尚未捕获到请求。发送一条消息触发模型调用。",
       "req.body": "有body", "req.truncated": "截断", "req.loadfull": "加载完整条目",
