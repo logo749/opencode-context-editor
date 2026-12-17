@@ -187,3 +187,51 @@ export function healPolicy(ctx: SemanticContext, policy: Policy): Policy {
   }
   return { ...policy, excludedTurns, disabledTools, updatedAt: Date.now() }
 }
+
+/** magpie-context style layered token composition of one assembled request. */
+export interface Composition {
+  readonly system: number
+  readonly tools: number
+  readonly history: number
+  readonly toolResults: number
+  readonly total: number
+}
+const est = (s: string): number => Math.ceil(s.length / 4)
+const partText = (p: { type: string; text?: string; [k: string]: unknown }): string =>
+  p.type === "text" ? (p.text ?? "") : JSON.stringify(p)
+
+export function composeTokens(
+  system: ReadonlyArray<{ text: string }>,
+  messages: ReadonlyArray<SemanticMessage>,
+  tools: ReadonlyArray<{ name: string; description: string }> | Record<string, { description: string }>,
+): Composition {
+  const toolList = Array.isArray(tools) ? tools : Object.entries(tools).map(([name, t]) => ({ name, description: t.description }))
+  const sys = system.reduce((n, b) => n + est(b.text), 0)
+  const tls = toolList.reduce((n, t) => n + est(t.name) + est(t.description), 0)
+  let history = 0
+  let toolResults = 0
+  for (const m of messages) {
+    for (const p of m.content) {
+      if (p.type === "tool-result") toolResults += est(partText(p))
+      else history += est(partText(p))
+    }
+  }
+  return { system: sys, tools: tls, history, toolResults, total: sys + tls + history + toolResults }
+}
+
+/** Approximate physical context window for the headroom gauge; undefined = unknown. */
+export function contextLimit(model: string): number | undefined {
+  const m = model.toLowerCase()
+  if (m.includes("gemini")) return 1_000_000
+  if (m.includes("claude")) return 200_000
+  if (m.includes("deepseek")) return 128_000
+  if (m.includes("gpt-4o") || m.includes("gpt-4.1")) return 128_000
+  if (m.includes("gpt-5") || m.includes("o3") || m.includes("o4")) return 400_000
+  if (m.includes("qwen")) return 128_000
+  if (m.includes("glm")) return 128_000
+  if (m.includes("kimi") || m.includes("moonshot")) return 128_000
+  return undefined
+}
+
+/** Bloat threshold (tokens added in one step) for the ⚡ marker, magpie-style. */
+export const BLOAT_DELTA = 15_000

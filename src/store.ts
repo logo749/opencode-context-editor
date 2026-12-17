@@ -61,6 +61,7 @@ export interface AssembledRec {
   type: "assembled"; requestID: string; at: number; kind: string; sessionID: string
   model: string; agent: string; tools: Array<{ name: string; description: string }>
   systemHash: string; messageHashes: string[]; bytes: number; options: Record<string, unknown>
+  comp?: { system: number; tools: number; history: number; toolResults: number; total: number }
 }
 export interface HttpRec {
   type: "http"; requestID: string; assembledID: string; at: number; kind: string; sessionID: string

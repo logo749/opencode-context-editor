@@ -7,6 +7,9 @@ import {
   turnKey,
   withNote,
   withNotes,
+  composeTokens,
+  contextLimit,
+  BLOAT_DELTA,
   NOTE_OPEN,
   NOTE_CLOSE,
   type Policy,
@@ -204,5 +207,34 @@ describe("store: multiple named note files", () => {
     writeFileSync(join(store.sessionDir(sid2), "note.md"), "legacy2")
     expect(store.listNotes(sid2).map((n) => n.name)).toEqual(["default", "other"])
     expect(store.readNote(sid2, "default")).toBe("legacy2")
+  })
+})
+
+describe("magpie-style composition", () => {
+  test("composeTokens splits system/tools/history/toolResults and sums", () => {
+    const sys = [{ text: "s".repeat(40) }] // 10t
+    const msgs: SemanticMessage[] = [
+      user("u1", "h".repeat(40)), // 10t history
+      { id: "t1", role: "tool", content: [{ type: "tool-result", toolCallId: "c", name: "read", result: "r".repeat(80) }] } as any, // ~20t+ toolResults
+    ]
+    const tools = [{ name: "read", description: "d".repeat(40) }] // 1+10
+    const c = composeTokens(sys, msgs, tools)
+    expect(c.system).toBe(10)
+    expect(c.tools).toBe(11)
+    expect(c.history).toBe(10)
+    expect(c.toolResults).toBeGreaterThan(10)
+    expect(c.total).toBe(c.system + c.tools + c.history + c.toolResults)
+  })
+  test("composeTokens accepts record-shaped tools", () => {
+    const c = composeTokens([], [], { read: { description: "abcd" } })
+    expect(c.tools).toBe(1 + 1)
+    expect(c.total).toBe(c.tools)
+  })
+  test("contextLimit maps known families and returns undefined otherwise", () => {
+    expect(contextLimit("claude-sonnet-4")).toBe(200_000)
+    expect(contextLimit("gemini-2.5-pro")).toBe(1_000_000)
+    expect(contextLimit("deepseek-chat")).toBe(128_000)
+    expect(contextLimit("totally-unknown-model")).toBeUndefined()
+    expect(BLOAT_DELTA).toBe(15_000)
   })
 })
