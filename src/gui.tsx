@@ -5,6 +5,8 @@ import { ContextEditor } from "./rpc.js"
 interface Turn { key: string; preview: string; tokens: number; parts: number; dropped: boolean; current: boolean }
 interface Tool { name: string; description: string; disabled: boolean }
 interface RequestMeta { requestID: string; at: number; type: "assembled" | "http" | "compaction"; kind: string; model: string; agent: string; messages: number; tools: number; bytes: number; body: boolean; truncated: boolean; format?: string }
+interface Comp { system: number; tools: number; history: number; toolResults: number; total: number }
+interface TrendPoint { requestID: string; at: number; kind: string; comp: Comp | null; bloat: boolean; compaction: boolean }
 interface State {
   captured: boolean
   policy: { excludedTurns: string[]; disabledTools: string[]; options: Record<string, unknown>; noteEnabled?: boolean }
@@ -14,6 +16,10 @@ interface State {
   options: Record<string, unknown>
   requests: RequestMeta[]
   notes: Array<{ name: string; text: string; enabled: boolean; bytes: number; path: string }>
+  trend?: TrendPoint[]
+  composition?: Comp | null
+  topConsumers?: Array<{ name: string; tokens: number }>
+  headroom?: { model: string; limit: number | null; used: number }
 }
 
 const border = "1px solid rgba(128,128,128,.3)"
@@ -62,6 +68,14 @@ function reuseArr<T>(prev: T[] | undefined, next: T[], key: (x: T) => string): T
   })
 }
 const kindTone = (k: string) => (k === "context" ? "#4caf7d" : k === "http" ? "#5b9dd9" : k === "compaction" ? "#e5a534" : "#888")
+// magpie-context layered composition palette.
+const COMP_KEYS = ["system", "tools", "history", "toolResults"] as const
+const COMP_COLOR: Record<string, string> = { system: "#a78bfa", tools: "#5b9dd9", history: "#4caf7d", toolResults: "#e5a534" }
+const COMP_LABEL: Record<string, string> = { system: "System", tools: "Tools", history: "History", toolResults: "Tool Results" }
+const ROLE_KEYS = ["system", "user", "assistant", "tool"] as const
+const estTok = (s: string) => Math.ceil(s.length / 4)
+const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`)
+const maxTrend = (s: State) => Math.max(1, ...(s.trend ?? []).map((t) => t.comp?.total ?? 0))
 const noteChip = (active: boolean) => ({
   ...btn, padding: "1px 8px", "border-radius": "10px", "font-size": "11px",
   ...(active ? { background: "rgba(91,157,217,.25)", "border-color": "#5b9dd9" } : {}),
@@ -92,6 +106,8 @@ function StudioView(props: { session: PanelProps["session"] }) {
   // folds the user expanded.
   const [openRows, setOpenRows] = createSignal<Set<string>>(new Set())
   const [openSys, setOpenSys] = createSignal<Set<string>>(new Set())
+  // magpie-style role filter for the per-turn message inspector (empty = all).
+  const [roleFilter, setRoleFilter] = createSignal<Set<string>>(new Set())
   let noteTimer: ReturnType<typeof setTimeout> | undefined
   let poll: ReturnType<typeof setInterval> | undefined
   let loading = false
@@ -112,6 +128,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
         system: reuseArr(prev?.system, s.system, (b) => b.text),
         tools: reuseArr(prev?.tools, s.tools, (t) => t.name),
         notes: reuseArr(prev?.notes, s.notes ?? [], (n) => n.name),
+        trend: reuseArr(prev?.trend, s.trend ?? [], (t) => t.requestID),
       })
       if (!dirty()) {
         setExcluded([...s.policy.excludedTurns])
@@ -311,6 +328,82 @@ function StudioView(props: { session: PanelProps["session"] }) {
       <Show when={state()} fallback={<div style={muted}>{ctx.t("waiting")}</div>}>
         {(s) => (
           <>
+            {/* magpie-style context composition + evolution trend. */}
+            <Show when={s().composition}>
+              {(comp) => (
+                <div style={card}>
+                  <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+                    <span style={sectionTitle}>{ctx.t("sec.comp")}</span>
+                    <Show when={s().headroom}>
+                      <span style={{ ...muted, "margin-left": "auto", "white-space": "nowrap", "font-size": "11px" }}>
+                        {fmtTok(s().headroom!.used)} / {s().headroom!.limit ? fmtTok(s().headroom!.limit!) : "?"}
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={s().headroom?.limit}>
+                    <div style={{ height: "4px", "border-radius": "2px", background: "rgba(128,128,128,.2)", overflow: "hidden" }}>
+                      <div style={{ height: "100%", width: `${Math.min(100, (s().headroom!.used / s().headroom!.limit!) * 100)}%`, background: (s().headroom!.used / s().headroom!.limit!) > 0.85 ? "#e5534b" : (s().headroom!.used / s().headroom!.limit!) > 0.6 ? "#e5a534" : "#4caf7d" }} />
+                    </div>
+                  </Show>
+                  <div style={{ display: "flex", height: "10px", "border-radius": "5px", overflow: "hidden", border }}>
+                    <For each={COMP_KEYS}>
+                      {(k) => (<div title={`${COMP_LABEL[k]} ${comp()[k]}t`} style={{ width: `${comp().total ? (comp()[k] / comp().total) * 100 : 0}%`, background: COMP_COLOR[k] }} />)}
+                    </For>
+                  </div>
+                  <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px" }}>
+                    <For each={COMP_KEYS}>
+                      {(k) => (
+                        <span style={{ display: "inline-flex", gap: "4px", "align-items": "center", "font-size": "11px" }}>
+                          <span style={{ width: "8px", height: "8px", "border-radius": "2px", background: COMP_COLOR[k] }} />
+                          {COMP_LABEL[k]} <span style={muted}>{comp()[k]}t</span>
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                  <Show when={(s().trend ?? []).length}>
+                    <div style={{ display: "flex", gap: "2px", "align-items": "flex-end", height: "56px", "margin-top": "4px" }}>
+                      <For each={s().trend ?? []}>
+                        {(p) => (
+                          <div
+                            title={p.compaction ? "✂ compaction" : `${p.comp?.total ?? 0}t${p.bloat ? " ⚡ bloat" : ""}`}
+                            onClick={() => { if (!p.compaction) { const r = s().requests.find((x) => x.requestID === p.requestID); if (r) { void openDetail(r); setOpenRows((prev) => new Set(prev).add(p.requestID)) } } }}
+                            style={{ flex: "1", "min-width": "6px", height: "100%", display: "flex", "flex-direction": "column", "justify-content": "flex-end", cursor: p.compaction ? "default" : "pointer", position: "relative" }}>
+                            <Show when={p.compaction || p.bloat}>
+                              <span style={{ position: "absolute", top: "-2px", left: "0", "font-size": "9px", "line-height": "1" }}>{p.compaction ? "✂" : "⚡"}</span>
+                            </Show>
+                            <Show when={p.comp} fallback={<div style={{ height: "2px", background: "#e5a534", width: "100%" }} />}>
+                              {(c) => (
+                                <div style={{ display: "flex", "flex-direction": "column", width: "100%", height: `${(c().total / maxTrend(s())) * 100}%`, "border-radius": "2px", overflow: "hidden" }}>
+                                  <For each={COMP_KEYS}>
+                                    {(k) => (<div style={{ width: "100%", height: `${c().total ? (c()[k] / c().total) * 100 : 0}%`, background: COMP_COLOR[k] }} />)}
+                                  </For>
+                                </div>
+                              )}
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={(s().topConsumers ?? []).length}>
+                    <details>
+                      <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("sec.top")}</summary>
+                      <For each={s().topConsumers ?? []}>
+                        {(c) => (
+                          <div style={{ display: "flex", gap: "6px", "align-items": "center", "font-size": "11px", "margin-top": "2px" }}>
+                            <span style={{ flex: "1" }}>{c.name}</span>
+                            <div style={{ width: "80px", height: "4px", background: "rgba(128,128,128,.2)", "border-radius": "2px", overflow: "hidden" }}>
+                              <div style={{ height: "100%", width: `${(c.tokens / (s().topConsumers![0].tokens || 1)) * 100}%`, background: COMP_COLOR.toolResults }} />
+                            </div>
+                            <span style={muted}>{c.tokens}t</span>
+                          </div>
+                        )}
+                      </For>
+                    </details>
+                  </Show>
+                </div>
+              )}
+            </Show>
             {/* Section 1: what will be sent next (inline editing). */}
             <div style={card}>
               <div style={sectionTitle}>{ctx.t("sec.next")}</div>
@@ -447,12 +540,27 @@ function StudioView(props: { session: PanelProps["session"] }) {
                                     </details>
                                   )}
                                 </For>
-                                <div style={{ "font-weight": "600" }}>{ctx.t("req.messages")}</div>
-                                <For each={d().messages ?? []}>
+                                <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                                  <span style={{ "font-weight": "600" }}>{ctx.t("req.messages")}</span>
+                                  <For each={ROLE_KEYS}>
+                                    {(rk) => (
+                                      <button style={noteChip(roleFilter().has(rk))}
+                                        onClick={() => setRoleFilter((prev) => { const n = new Set(prev); if (n.has(rk)) n.delete(rk); else n.add(rk); return n })}>
+                                        {rk}
+                                      </button>
+                                    )}
+                                  </For>
+                                </div>
+                                <For each={(d().messages ?? []).filter((m: any) => roleFilter().size === 0 || roleFilter().has(m.role))}>
                                   {(m: any) => (
                                     <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                                      <summary style={{ cursor: "pointer" }}><span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span> {(Array.isArray(m.content) ? m.content.filter((p: any) => p.type === "text").map((p: any) => p.text).join(" ") : "").slice(0, 60)}</summary>
+                                      <summary style={{ cursor: "pointer", display: "flex", gap: "6px", "align-items": "center" }}>
+                                        <span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span>
+                                        <span style={{ flex: "1", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{(Array.isArray(m.content) ? m.content.filter((p: any) => p.type === "text").map((p: any) => p.text).join(" ") : "").slice(0, 60)}</span>
+                                        <span style={{ ...muted, "white-space": "nowrap", "font-size": "10px" }}>{estTok(JSON.stringify(m.content))}t · {JSON.stringify(m.content).length}c · {Math.round((estTok(JSON.stringify(m.content)) / Math.max(1, (d().messages ?? []).reduce((n: number, x: any) => n + estTok(JSON.stringify(x.content)), 0))) * 100)}%</span>
+                                      </summary>
                                       <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{JSON.stringify(m.content, null, 2)}</pre>
+                                      <button style={linkBtn} onClick={() => void copyText(`msg-${r.requestID}-${m.id ?? ""}`, JSON.stringify(m.content, null, 2))}>{ctx.t("req.copy")}</button>
                                     </details>
                                   )}
                                 </For>
@@ -516,6 +624,7 @@ export default Plugin.define({
       "status.captured": "Captured", "status.requests": "requests", "status.waiting": "Waiting for the first model call…",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       "sec.next": "Next request", "sec.history": "Request history", "sec.diag": "Diagnostics",
+      "sec.comp": "Context composition", "sec.top": "Top token consumers",
       turns: "Turns", tools: "Tools", system: "System", options: "Options (JSON)", current: "(current turn)",
       empty: "No turns captured yet. Send a new message to trigger a model call.",
       waiting: "Waiting for a model call… send a message in this session to start capturing.",
@@ -536,6 +645,7 @@ export default Plugin.define({
       "status.captured": "已捕获", "status.requests": "次请求", "status.waiting": "等待首次模型调用…",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       "sec.next": "下次发送", "sec.history": "请求历史", "sec.diag": "诊断",
+      "sec.comp": "上下文构成", "sec.top": "Token 消耗源 Top",
       turns: "对话轮次", tools: "工具", system: "System", options: "参数（JSON）", current: "（当前轮）",
       empty: "尚未捕获到轮次。发送一条新消息触发模型调用。",
       waiting: "等待模型调用…请在会话中发送一条消息开始捕获。",
