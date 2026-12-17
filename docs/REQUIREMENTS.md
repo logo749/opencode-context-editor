@@ -92,13 +92,15 @@
 
 ## 十四、会话笔记（NOTE）
 
-49. REQ-NOTE-01【Ubiquitous】✅ 系统应为每个会话维护一份 Markdown 笔记（`note.md`），存于 per-user 状态目录、仓库之外，跨重启持久。
-50. REQ-NOTE-02【WHILE】✅ 在笔记非空且自动注入开启期间，系统应在 `context` 钩子中把笔记作为**最后一个 system 块**（`<session-note>…</session-note>`）附加到每次模型请求；尾部追加以保持前缀缓存不变。
-51. REQ-NOTE-03【IF-THEN】✅ 若笔记为空/纯空白或自动注入关闭，则系统应不注入任何 system 块（no-op）。
-52. REQ-NOTE-04【WHEN】✅ 当用户在笔记区输入（防抖自动保存）或切换自动注入时，系统应经 RPC `setNote` 写盘并广播变更；GUI 与 AI 看到同一份笔记。
-53. REQ-NOTE-05【Ubiquitous】✅ 系统应注册 `session_note` 工具（action=read/write/append/clear），使 AI 能读写当前会话笔记；工具以 `toolCtx.sessionID` 定位会话，写后广播变更。
+49. REQ-NOTE-01【Ubiquitous】✅ 系统应为每个会话维护**多份命名** Markdown 笔记（`notes/<name>.md`，名字由用户/AI 指定，缺省 `default`），存于 per-user 状态目录、仓库之外，跨重启持久；名字中的路径不安全字符应被 sanitise。
+50. REQ-NOTE-02【WHILE】✅ 在自动注入开启期间，系统应在 `context` 钩子中把**每份非空笔记**按名字排序作为尾部 system 块（`<session-note name="…">…</session-note>`）附加到每次模型请求；尾部追加以保持前缀缓存不变。
+51. REQ-NOTE-03【IF-THEN】✅ 若某份笔记为空/纯空白则跳过该块；若自动注入（总开关）关闭则不注入任何笔记块（no-op）。
+52. REQ-NOTE-04【WHEN】✅ 当用户选择/新建/删除笔记、在编辑区输入（防抖自动保存）或切换自动注入时，系统应经 RPC `setNote`（带 name）/`deleteNote` 写盘并广播变更；GUI 与 AI 看到同一组笔记。
+53. REQ-NOTE-05【Ubiquitous】✅ 系统应注册 `session_note` 工具（action=list/read/write/append/clear/delete，name 可选缺省 default），使 AI 能按名字读写当前会话笔记；工具以 `toolCtx.sessionID` 定位会话，写后广播变更。
 54. REQ-NOTE-06【IF-THEN】✅ 若运行环境不提供 `ctx.tool.transform`，系统应跳过工具注册而不影响捕获与注入（guard）。
-55. REQ-NOTE-07【WHEN】✅ 当笔记被注入时，系统应记录 `note.inject` 日志并在装配快照中保留该 system 块，供 Requests 详情查看。
+55. REQ-NOTE-07【WHEN】✅ 当笔记被注入时，系统应记录 `note.inject` 日志（含份数与总字节）并在装配快照中保留这些 system 块，供请求历史详情查看。
+56. REQ-NOTE-08【IF-THEN】✅ 若存在旧版单文件 `note.md` 且 `notes/default.md` 尚不存在，系统应在首次访问时将其迁移为 `notes/default.md`（即使 `notes/` 已含其它命名笔记）；若 default 已存在则不覆盖。
+57. REQ-NOTE-09【WHEN】✅ 当用户删除某份笔记时，系统应仅移除该文件并刷新列表与选中态，不影响其它笔记与总开关。
 
 ## 验收闸门
 
