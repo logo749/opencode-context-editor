@@ -1,4 +1,7 @@
 import { Plugin } from "@opencode/plugin"
+import { writeFileSync, mkdirSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { ContextEditor } from "./rpc.js"
 import {
   type Policy,
@@ -80,6 +83,38 @@ const shared = {
   listeners: new Set<(sessionID: string) => void>(),
 }
 
+// Optional on-disk diagnostics for headless / no-GUI debugging: set CE_DEBUG_FILE
+// to a path and every log line also snapshots counts/captures/instances there.
+// Independently of that env var, we ALWAYS write a snapshot under the OS temp dir
+// (per instance + latest.json) so a desktop user can inspect whether hooks fire at
+// all, and in which process/location, without any configuration.
+const DEBUG_FILE = process.env.CE_DEBUG_FILE
+let currentInstance = ""
+function dump() {
+  const payload = JSON.stringify(
+    {
+      hookCounts: shared.hookCounts,
+      captured: [...shared.semantic.keys()],
+      wireSessions: [...shared.wire.keys()],
+      instances: shared.instances,
+      logs: shared.logs.slice(-60),
+    },
+    null,
+    2,
+  )
+  if (DEBUG_FILE) {
+    try {
+      writeFileSync(DEBUG_FILE, payload)
+    } catch {}
+  }
+  try {
+    const dir = join(tmpdir(), "opencode-context-editor")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "latest.json"), payload)
+    if (currentInstance) writeFileSync(join(dir, `${currentInstance}.json`), payload)
+  } catch {}
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
@@ -88,6 +123,7 @@ export default Plugin.define({
     // runs the session's agent loop. Exposing this identity lets the Log tab reveal a
     // mismatch (RPC answered here, but hooks fire on a different server instance).
     const instance = Math.random().toString(36).slice(2, 8)
+    currentInstance = instance
     const location = ctx.location?.directory ?? "?"
     const appVersion = ctx.app?.version ?? "?"
     shared.instances.push({ instance, location, appVersion, ts: Date.now() })
@@ -113,6 +149,7 @@ export default Plugin.define({
         ...(detail !== undefined ? { detail } : {}),
       })
       while (logs.length > LOG_CAP) logs.shift()
+      dump()
     }
 
     const storageKey = (sessionID: string) => `policy/${sessionID}`
