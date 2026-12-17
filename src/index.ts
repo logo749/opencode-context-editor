@@ -7,7 +7,7 @@ import {
   listTurns,
   applyPolicy,
   healPolicy,
-  withNote,
+  withNotes,
   type SemanticContext,
   type SemanticMessage,
 } from "./policy.js"
@@ -109,13 +109,17 @@ export default Plugin.define({
         log("info", "context.enter", sessionID)
         const policy = await loadPolicy(sessionID)
         const messages = event.messages as unknown as SemanticMessage[]
-        // Auto-inject the session note as the last system block (tail append keeps
-        // the preceding prefix cache intact). Recorded below so the UI shows it.
-        const note = store.readNote(sessionID)
-        const injected = withNote(event.system as any[], note, policy.noteEnabled)
+        // Auto-inject every non-empty session note as trailing system blocks
+        // (tail append keeps the preceding prefix cache intact). Recorded below
+        // so the UI shows them. Master switch = policy.noteEnabled.
+        const entries = store
+          .listNotes(sessionID)
+          .map((n) => ({ name: n.name, text: store.readNote(sessionID, n.name) }))
+          .filter((n) => n.text.trim().length > 0)
+        const injected = withNotes(event.system as any[], entries, policy.noteEnabled)
         if (injected.length !== (event.system as any[]).length) {
           event.system = injected as unknown as typeof event.system
-          log("info", "note.inject", sessionID, `bytes=${note.length}`)
+          log("info", "note.inject", sessionID, `notes=${entries.length} bytes=${entries.reduce((a, n) => a + n.text.length, 0)}`)
         }
         const systemHash = store.writeSystem(sessionID, event.system as any)
         const messageHashes = store.writeMessages(sessionID, messages as any[])
@@ -251,12 +255,10 @@ export default Plugin.define({
           options: (view?.options ?? {}) as Record<string, unknown>,
           wire: wire as unknown as Record<string, unknown>[],
           requests: requests as unknown as Record<string, unknown>[],
-          note: {
-            text: store.readNote(sessionID),
-            enabled: policy.noteEnabled,
-            bytes: store.readNote(sessionID).length,
-            path: store.notePath(sessionID),
-          } as unknown as Record<string, unknown>,
+          notes: store.listNotes(sessionID).map((n) => {
+            const text = store.readNote(sessionID, n.name)
+            return { name: n.name, text, enabled: policy.noteEnabled, bytes: text.length, path: n.path }
+          }) as unknown as Record<string, unknown>[],
         }
       },
 
@@ -290,19 +292,28 @@ export default Plugin.define({
       },
 
       setNote: async (input) => {
-        const { sessionID, text, enabled } = input as { sessionID: string; text?: string; enabled?: boolean }
-        if (text !== undefined) store.writeNote(sessionID, text)
+        const { sessionID, name, text, enabled } = input as { sessionID: string; name?: string; text?: string; enabled?: boolean }
+        const noteName = name ?? store.DEFAULT_NOTE
+        if (text !== undefined) store.writeNote(sessionID, noteName, text)
         if (enabled !== undefined) {
           const prev = await loadPolicy(sessionID)
           await savePolicy(sessionID, { ...prev, noteEnabled: enabled, updatedAt: Date.now() })
         }
         const policy = await loadPolicy(sessionID)
-        const cur = store.readNote(sessionID)
-        log("info", "rpc.setNote", sessionID, `bytes=${cur.length} enabled=${policy.noteEnabled}`)
+        const cur = store.readNote(sessionID, noteName)
+        log("info", "rpc.setNote", sessionID, `name=${noteName} bytes=${cur.length} enabled=${policy.noteEnabled}`)
         void emitChanged(sessionID)
         return {
-          note: { text: cur, enabled: policy.noteEnabled, bytes: cur.length, path: store.notePath(sessionID) } as unknown as Record<string, unknown>,
+          note: { name: noteName, text: cur, enabled: policy.noteEnabled, bytes: cur.length, path: store.notePath(sessionID, noteName) } as unknown as Record<string, unknown>,
         }
+      },
+
+      deleteNote: async (input) => {
+        const { sessionID, name } = input as { sessionID: string; name: string }
+        const ok = store.deleteNote(sessionID, name)
+        log("info", "rpc.deleteNote", sessionID, `name=${name} ok=${ok}`)
+        void emitChanged(sessionID)
+        return { ok }
       },
 
       getWire: async (input, context) => {
@@ -367,18 +378,19 @@ export default Plugin.define({
       },
     })
 
-    // --- AI-editable note tool: the model reads/writes the same per-session note ---
+    // --- AI-editable note tool: the model reads/writes the same per-session notes ---
     if (typeof ctx.tool?.transform === "function") {
       await ctx.tool.transform((editor) => {
       editor.add({
         name: "session_note",
         description:
-          "Read or edit the persistent note of the CURRENT session. While enabled, the note is auto-injected as the last system block (<session-note>…</session-note>) of every model request. action=read views it, write replaces it, append adds a line, clear empties it. Persists across restarts; the user sees and edits the same note in the Context Editor panel.",
+          "Read or edit the persistent named notes of the CURRENT session. A session can hold several note files (name defaults to \"default\"). While auto-inject is enabled, every non-empty note is appended as a trailing system block (<session-note name=\"…\">…</session-note>) of each model request. action=list lists names, read views one, write replaces/creates it, append adds a line, clear empties it, delete removes the file. Persists across restarts; the user sees and edits the same notes in the Context Editor panel.",
         input: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["read", "write", "append", "clear"], description: "read | write | append | clear" },
-            text: { type: "string", description: "Note body for write, or the line for append. Ignored for read/clear." },
+            action: { type: "string", enum: ["list", "read", "write", "append", "clear", "delete"], description: "list | read | write | append | clear | delete" },
+            name: { type: "string", description: "Note file name (without .md). Defaults to \"default\". Required for delete." },
+            text: { type: "string", description: "Note body for write, or the line for append. Ignored for list/read/clear/delete." },
           },
           required: ["action"],
           additionalProperties: false,
@@ -386,14 +398,22 @@ export default Plugin.define({
         execute: async (input: any, toolCtx: any) => {
           const sessionID = toolCtx.sessionID as string
           const action = String(input?.action ?? "read")
+          const name = typeof input?.name === "string" && input.name.trim() ? input.name : store.DEFAULT_NOTE
           const text = typeof input?.text === "string" ? input.text : ""
-          let next = store.readNote(sessionID)
-          if (action === "write") { store.writeNote(sessionID, text); next = text }
-          else if (action === "append") { next = store.appendNote(sessionID, text) }
-          else if (action === "clear") { store.writeNote(sessionID, ""); next = "" }
-          log("info", "tool.session_note", sessionID, `action=${action} bytes=${next.length}`)
+          if (action === "list") {
+            const names = store.listNotes(sessionID).map((n) => `${n.name} (${store.readNote(sessionID, n.name).length} chars)`)
+            log("info", "tool.session_note", sessionID, `action=list count=${names.length}`)
+            return { content: names.length ? names.join("\n") : "(no notes yet)" }
+          }
+          let next = store.readNote(sessionID, name)
+          if (action === "write") { store.writeNote(sessionID, name, text); next = text }
+          else if (action === "append") { next = store.appendNote(sessionID, name, text) }
+          else if (action === "clear") { store.writeNote(sessionID, name, ""); next = "" }
+          else if (action === "delete") { store.deleteNote(sessionID, name); next = "" }
+          log("info", "tool.session_note", sessionID, `action=${action} name=${name} bytes=${next.length}`)
           void emitChanged(sessionID)
-          return { content: action === "read" ? (next || "(note is empty)") : `note ${action} ok (${next.length} chars):\n${next}` }
+          if (action === "delete") return { content: `note "${name}" deleted` }
+          return { content: action === "read" ? (next || `(note "${name}" is empty)`) : `note "${name}" ${action} ok (${next.length} chars):\n${next}` }
         },
       } as any)
       })

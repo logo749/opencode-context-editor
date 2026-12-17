@@ -6,6 +6,7 @@ import {
   listTurns,
   turnKey,
   withNote,
+  withNotes,
   NOTE_OPEN,
   NOTE_CLOSE,
   type Policy,
@@ -149,5 +150,59 @@ describe("withNote", () => {
   })
   test("emptyPolicy enables note injection by default", () => {
     expect(emptyPolicy().noteEnabled).toBe(true)
+  })
+})
+
+describe("withNotes (multiple named notes)", () => {
+  const sys = [{ type: "text", text: "base system" }]
+  test("appends one named block per non-empty note, in given order", () => {
+    const out = withNotes(sys, [{ name: "default", text: "a" }, { name: "todo", text: "b" }], true)
+    expect(out.length).toBe(3)
+    expect(out[1].text).toBe(`<session-note name="default">\na\n${NOTE_CLOSE}`)
+    expect(out[2].text).toBe(`<session-note name="todo">\nb\n${NOTE_CLOSE}`)
+  })
+  test("skips empty/whitespace notes and keeps prefix identical", () => {
+    const out = withNotes(sys, [{ name: "x", text: "  " }, { name: "y", text: "keep" }], true)
+    expect(out.length).toBe(2)
+    expect(JSON.stringify(out.slice(0, sys.length))).toBe(JSON.stringify(sys))
+  })
+  test("master switch off => unchanged", () => {
+    expect(withNotes(sys, [{ name: "x", text: "a" }], false)).toEqual(sys)
+  })
+})
+
+describe("store: multiple named note files", () => {
+  test("write/list/read/append/delete by name + legacy note.md migration", async () => {
+    const { mkdtempSync, writeFileSync, mkdirSync, existsSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    process.env.CE_STORE_DIR = mkdtempSync(join(tmpdir(), "ce-notes-"))
+    const store = await import("../src/store")
+    const sid = "ses_multi"
+    // legacy single note migrates to notes/default.md
+    mkdirSync(store.sessionDir(sid), { recursive: true })
+    writeFileSync(join(store.sessionDir(sid), "note.md"), "legacy body")
+    expect(store.listNotes(sid).map((n) => n.name)).toEqual(["default"])
+    expect(store.readNote(sid, "default")).toBe("legacy body")
+    expect(existsSync(join(store.sessionDir(sid), "note.md"))).toBe(false)
+    // second named note
+    store.writeNote(sid, "todo", "- item")
+    expect(store.listNotes(sid).map((n) => n.name)).toEqual(["default", "todo"])
+    expect(store.appendNote(sid, "todo", "- item2")).toBe("- item\n- item2\n")
+    expect(store.readNote(sid, "todo")).toBe("- item\n- item2\n")
+    // unsafe name chars sanitized
+    store.writeNote(sid, "a/b:c", "x")
+    expect(store.listNotes(sid).some((n) => n.name === "a_b_c")).toBe(true)
+    // delete
+    expect(store.deleteNote(sid, "todo")).toBe(true)
+    expect(store.listNotes(sid).map((n) => n.name)).toEqual(["a_b_c", "default"])
+    expect(store.readNote(sid, "todo")).toBe("")
+    // legacy migrates even when notes/ already holds other named notes
+    const sid2 = "ses_multi2"
+    mkdirSync(join(store.sessionDir(sid2), "notes"), { recursive: true })
+    writeFileSync(join(store.sessionDir(sid2), "notes", "other.md"), "other body")
+    writeFileSync(join(store.sessionDir(sid2), "note.md"), "legacy2")
+    expect(store.listNotes(sid2).map((n) => n.name)).toEqual(["default", "other"])
+    expect(store.readNote(sid2, "default")).toBe("legacy2")
   })
 })
