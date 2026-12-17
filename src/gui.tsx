@@ -51,6 +51,16 @@ const badge = (tone: string) => ({
 const sectionTitle = { "font-weight": "600", "font-size": "12px", margin: "2px 0" } as const
 const card = { border, "border-radius": "8px", padding: "8px", display: "flex", "flex-direction": "column", gap: "6px" } as const
 const fmtBytes = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : n > 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`)
+// Reuse previous item objects when unchanged so <For> (reference-keyed) keeps the
+// same DOM nodes across 2s polls — expanded <details> folds survive refresh.
+function reuseArr<T>(prev: T[] | undefined, next: T[], key: (x: T) => string): T[] {
+  if (!prev) return next
+  const m = new Map(prev.map((x) => [key(x), x]))
+  return next.map((x) => {
+    const p = m.get(key(x))
+    return p && JSON.stringify(p) === JSON.stringify(x) ? p : x
+  })
+}
 const kindTone = (k: string) => (k === "context" ? "#4caf7d" : k === "http" ? "#5b9dd9" : k === "compaction" ? "#e5a534" : "#888")
 const noteChip = (active: boolean) => ({
   ...btn, padding: "1px 8px", "border-radius": "10px", "font-size": "11px",
@@ -78,6 +88,10 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const [noteEnabled, setNoteEnabled] = createSignal(true)
   const [noteEditing, setNoteEditing] = createSignal(false)
   const [noteSave, setNoteSave] = createSignal<"idle" | "saving" | "saved">("idle")
+  // Controlled open-state so 2s polling (which rebuilds For rows) never collapses
+  // folds the user expanded.
+  const [openRows, setOpenRows] = createSignal<Set<string>>(new Set())
+  const [openSys, setOpenSys] = createSignal<Set<string>>(new Set())
   let noteTimer: ReturnType<typeof setTimeout> | undefined
   let poll: ReturnType<typeof setInterval> | undefined
   let loading = false
@@ -90,7 +104,15 @@ function StudioView(props: { session: PanelProps["session"] }) {
     loading = true
     try {
       const s = (await api().getState({ sessionID: props.session.id })) as unknown as State
-      setState(s)
+      const prev = state()
+      setState({
+        ...s,
+        requests: reuseArr(prev?.requests, s.requests, (r) => r.requestID),
+        turns: reuseArr(prev?.turns, s.turns, (t) => t.key),
+        system: reuseArr(prev?.system, s.system, (b) => b.text),
+        tools: reuseArr(prev?.tools, s.tools, (t) => t.name),
+        notes: reuseArr(prev?.notes, s.notes ?? [], (n) => n.name),
+      })
       if (!dirty()) {
         setExcluded([...s.policy.excludedTurns])
         setDisabled([...s.policy.disabledTools])
@@ -112,7 +134,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
   }
   createEffect(() => {
     void props.session.id; void serverID()
-    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote("")
+    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote(""); setOpenRows(new Set<string>()); setOpenSys(new Set<string>())
     if (noteTimer) { clearTimeout(noteTimer); noteTimer = undefined }
     void load()
   })
@@ -320,7 +342,9 @@ function StudioView(props: { session: PanelProps["session"] }) {
                 <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("system")} · {s().system.length}</summary>
                 <For each={s().system}>
                   {(b) => (
-                    <details style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}>
+                    <details style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}
+                      open={openSys().has(b.text)}
+                      onToggle={(e) => { const o = e.currentTarget.open; setOpenSys((prev) => { const n = new Set(prev); if (o) n.add(b.text); else n.delete(b.text); return n }) }}>
                       <summary style={{ cursor: "pointer" }}>{b.text.slice(0, 60) || "(empty)"} <span style={muted}>{b.tokens}t</span></summary>
                       <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "240px", overflow: "auto" }}>{b.text}</pre>
                     </details>
@@ -387,7 +411,9 @@ function StudioView(props: { session: PanelProps["session"] }) {
                 <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
                   <For each={filteredRequests()}>
                     {(r) => (
-                      <details style={{ border, "border-radius": "6px" }} onToggle={(e) => { if (e.currentTarget.open) void openDetail(r) }}>
+                      <details style={{ border, "border-radius": "6px" }}
+                        open={openRows().has(r.requestID)}
+                        onToggle={(e) => { const o = e.currentTarget.open; setOpenRows((prev) => { const n = new Set(prev); if (o) n.add(r.requestID); else n.delete(r.requestID); return n }); if (o) void openDetail(r) }}>
                         <summary style={{ cursor: "pointer", display: "flex", gap: "8px", "align-items": "center", padding: "4px 8px", "list-style": "none" }}>
                           <span style={muted}>{new Date(r.at).toLocaleTimeString()}</span>
                           <span style={badge(kindTone(r.kind))}>{r.kind}</span>
