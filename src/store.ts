@@ -161,6 +161,27 @@ export function writePolicy(sid: string, p: unknown) {
   writeFileSync(join(ensureSession(sid), "policy.json"), JSON.stringify(p))
 }
 
+// Per-session note: one plain Markdown file outside the repo (opencode-notes style).
+export function notePath(sid: string): string {
+  return join(sessionDir(sid), "note.md")
+}
+export function readNote(sid: string): string {
+  try {
+    return readFileSync(notePath(sid), "utf8")
+  } catch {
+    return ""
+  }
+}
+export function writeNote(sid: string, text: string) {
+  writeFileSync(join(ensureSession(sid), "note.md"), text, "utf8")
+}
+export function appendNote(sid: string, line: string): string {
+  const cur = readNote(sid)
+  const next = cur.length === 0 || cur.endsWith("\n") ? cur + line + "\n" : cur + "\n" + line + "\n"
+  writeNote(sid, next)
+  return next
+}
+
 export function appendLog(entry: unknown) {
   mkdirSync(STORE_ROOT, { recursive: true })
   appendLine(join(STORE_ROOT, "logs.ndjson"), entry)

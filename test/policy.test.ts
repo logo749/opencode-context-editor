@@ -5,6 +5,9 @@ import {
   healPolicy,
   listTurns,
   turnKey,
+  withNote,
+  NOTE_OPEN,
+  NOTE_CLOSE,
   type Policy,
   type SemanticContext,
   type SemanticMessage,
@@ -119,5 +122,32 @@ describe("healPolicy", () => {
     const c = ctx()
     const p = policy({ excludedTurns: ["m1"], disabledTools: ["edit"] })
     expect(healPolicy(c, p)).toBe(p)
+  })
+})
+
+describe("withNote", () => {
+  const sys = [{ type: "text", text: "base system" }]
+  test("appends the note as the LAST system block, wrapped in markers", () => {
+    const out = withNote(sys, "remember: port 3100", true)
+    expect(out.length).toBe(2)
+    expect(out[0]).toEqual(sys[0])
+    expect(out[1].text).toBe(`${NOTE_OPEN}\nremember: port 3100\n${NOTE_CLOSE}`)
+  })
+  test("keeps the preceding prefix byte-identical (cache friendly)", () => {
+    const out = withNote(sys, "x", true)
+    expect(JSON.stringify(out.slice(0, sys.length))).toBe(JSON.stringify(sys))
+  })
+  test("no-op when disabled or note empty/whitespace", () => {
+    expect(withNote(sys, "x", false)).toEqual(sys)
+    expect(withNote(sys, "", true)).toEqual(sys)
+    expect(withNote(sys, "   \n ", true)).toEqual(sys)
+  })
+  test("does not mutate the input array", () => {
+    const before = JSON.stringify(sys)
+    withNote(sys, "x", true)
+    expect(JSON.stringify(sys)).toBe(before)
+  })
+  test("emptyPolicy enables note injection by default", () => {
+    expect(emptyPolicy().noteEnabled).toBe(true)
   })
 })
