@@ -64,6 +64,22 @@ function redactHeaders(h: Headers): Record<string, string> {
 
 const wireID = () => `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 
+// Process-wide shared state. The desktop sidecar loads one plugin instance per
+// location (home + each project directory). Hooks fire in the instance of the
+// session's location, while an RPC call may be answered by a different instance;
+// per-setup closures would keep those captures invisible to each other. Sharing
+// state across instances of the same server process fixes that, and a shared
+// listener bus lets any instance's change reach every registration's events.
+const shared = {
+  policies: new Map<string, Policy>(),
+  semantic: new Map<string, SemanticView>(),
+  wire: new Map<string, WireSnapshot[]>(),
+  logs: [] as LogEntry[],
+  hookCounts: { context: 0, "http.request": 0, compaction: 0 } as Record<string, number>,
+  instances: [] as Array<{ instance: string; location: string; appVersion: string; ts: number }>,
+  listeners: new Set<(sessionID: string) => void>(),
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
@@ -74,14 +90,18 @@ export default Plugin.define({
     const instance = Math.random().toString(36).slice(2, 8)
     const location = ctx.location?.directory ?? "?"
     const appVersion = ctx.app?.version ?? "?"
-    const policies = new Map<string, Policy>()
-    const semantic = new Map<string, SemanticView>()
-    const wire = new Map<string, WireSnapshot[]>()
-    let emitChanged: (sessionID: string) => void = () => {}
+    shared.instances.push({ instance, location, appVersion, ts: Date.now() })
+    while (shared.instances.length > 12) shared.instances.shift()
+    const policies = shared.policies
+    const semantic = shared.semantic
+    const wire = shared.wire
+    const emitChanged = (sessionID: string) => {
+      for (const fn of shared.listeners) fn(sessionID)
+    }
 
-    // Diagnostic log (global ring buffer, all sessions) + hook fire counters.
-    const logs: LogEntry[] = []
-    const hookCounts: Record<string, number> = { context: 0, "http.request": 0, compaction: 0 }
+    // Diagnostic log (process-wide ring buffer, all instances/sessions) + hook counters.
+    const logs = shared.logs
+    const hookCounts = shared.hookCounts
     const log = (level: LogEntry["level"], event: string, sessionID?: string, detail?: string) => {
       // Omit undefined keys: the RPC output validator rejects non-JSON values
       // (undefined) anywhere in the payload, e.g. logs[0].sessionID for "setup".
@@ -300,6 +320,7 @@ export default Plugin.define({
             instance,
             location,
             appVersion,
+            instances: shared.instances,
             hookCounts,
             capturedSessions: [...semantic.keys()],
             wireSessions: [...wire.keys()],
@@ -309,14 +330,15 @@ export default Plugin.define({
       },
     })
 
-    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}`)
+    log("info", "setup", undefined, `hooks registered: context, http.request, compaction; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}; instances=${shared.instances.length}`)
 
-    emitChanged = (sessionID) => void registration.events.emit("changed", { sessionID })
+    const notify = (sessionID: string) => void registration.events.emit("changed", { sessionID })
+    shared.listeners.add(notify)
 
     return () => {
-      policies.clear()
-      semantic.clear()
-      wire.clear()
+      shared.listeners.delete(notify)
+      const i = shared.instances.findIndex((x) => x.instance === instance)
+      if (i >= 0) shared.instances.splice(i, 1)
     }
   },
 })
