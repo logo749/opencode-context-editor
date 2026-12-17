@@ -4,16 +4,14 @@ import { ContextEditor } from "./rpc.js"
 
 interface Turn { key: string; preview: string; tokens: number; parts: number; dropped: boolean; current: boolean }
 interface Tool { name: string; description: string; disabled: boolean }
-interface WireMeta { id: string; ts: number; kind: string; format: string; model: string; lossless: boolean; summary: { systemBlocks: number; messages: number; tools: number; tokens: number }; truncated?: boolean; wireBytes?: number }
 interface RequestMeta { requestID: string; at: number; type: "assembled" | "http" | "compaction"; kind: string; model: string; agent: string; messages: number; tools: number; bytes: number; body: boolean; truncated: boolean; format?: string }
 interface State {
   captured: boolean
-  policy: { excludedTurns: string[]; disabledTools: string[]; options: Record<string, unknown> }
+  policy: { excludedTurns: string[]; disabledTools: string[]; options: Record<string, unknown>; noteEnabled?: boolean }
   turns: Turn[]
   tools: Tool[]
   system: Array<{ text: string; tokens: number }>
   options: Record<string, unknown>
-  wire: WireMeta[]
   requests: RequestMeta[]
   note: { text: string; enabled: boolean; bytes: number; path: string }
 }
@@ -41,16 +39,23 @@ const btn = {
   "font-size": "12px", padding: "3px 10px", border, "border-radius": "6px",
   background: "transparent", color: "inherit", cursor: "pointer",
 } as const
+const primaryBtn = { ...btn, background: "rgba(91,157,217,.25)", "border-color": "#5b9dd9" } as const
+const linkBtn = {
+  "font-size": "11px", background: "none", border: "none", color: "inherit",
+  opacity: "0.7", cursor: "pointer", padding: "0", "text-decoration": "underline",
+} as const
 const badge = (tone: string) => ({
   "font-size": "10px", padding: "1px 6px", "border-radius": "8px",
   border: `1px solid ${tone}`, color: tone, "white-space": "nowrap",
 }) as const
+const sectionTitle = { "font-weight": "600", "font-size": "12px", margin: "2px 0" } as const
+const card = { border, "border-radius": "8px", padding: "8px", display: "flex", "flex-direction": "column", gap: "6px" } as const
 const fmtBytes = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : n > 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`)
+const kindTone = (k: string) => (k === "context" ? "#4caf7d" : k === "http" ? "#5b9dd9" : k === "compaction" ? "#e5a534" : "#888")
 
 function StudioView(props: { session: PanelProps["session"] }) {
   const ctx = usePlugin()
   const [state, setState] = createSignal<State | undefined>()
-  const [tab, setTab] = createSignal<"requests" | "note" | "edit" | "log">("requests")
   const [excluded, setExcluded] = createSignal<string[]>([])
   const [disabled, setDisabled] = createSignal<string[]>([])
   const [optionsText, setOptionsText] = createSignal("{}")
@@ -58,18 +63,16 @@ function StudioView(props: { session: PanelProps["session"] }) {
   const [error, setError] = createSignal("")
   const [logs, setLogs] = createSignal<any[]>([])
   const [debug, setDebug] = createSignal<any>(null)
-  const [copied, setCopied] = createSignal(false)
-  // Per-session note (auto-injected into every request; user- and AI-editable).
+  const [copied, setCopied] = createSignal("")
+  const [search, setSearch] = createSignal("")
+  const [details, setDetails] = createSignal<Record<string, any>>({})
+  // Note: edited inline, auto-saved after a short debounce (no save button).
   const [noteText, setNoteText] = createSignal("")
   const [noteEnabled, setNoteEnabled] = createSignal(true)
-  const [noteDirty, setNoteDirty] = createSignal(false)
-  // Requests view (modeled on opencode-prompt-logger): search + kind filter + detail.
-  const [search, setSearch] = createSignal("")
-  const [kindFilter, setKindFilter] = createSignal<"all" | "context" | "http" | "compaction">("all")
-  const [detail, setDetail] = createSignal<any>(null)
-  const [detailKind, setDetailKind] = createSignal<"assembled" | "http" | "compaction">("assembled")
-  const [detailID, setDetailID] = createSignal("")
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const [noteEditing, setNoteEditing] = createSignal(false)
+  const [noteSave, setNoteSave] = createSignal<"idle" | "saving" | "saved">("idle")
+  let noteTimer: ReturnType<typeof setTimeout> | undefined
+  let poll: ReturnType<typeof setInterval> | undefined
   let loading = false
 
   const api = () => (props.session.server?.client ?? ctx.client).rpc(ContextEditor)
@@ -86,7 +89,7 @@ function StudioView(props: { session: PanelProps["session"] }) {
         setDisabled([...s.policy.disabledTools])
         setOptionsText(JSON.stringify(s.policy.options ?? {}, null, 2))
       }
-      if (!noteDirty()) {
+      if (!noteEditing()) {
         setNoteText(s.note?.text ?? "")
         setNoteEnabled(s.note?.enabled ?? true)
       }
@@ -97,30 +100,27 @@ function StudioView(props: { session: PanelProps["session"] }) {
       loading = false
     }
   }
-  const scheduleLoad = () => {
-    if (timer) return
-    timer = setTimeout(() => { timer = undefined; void load() }, 400)
-  }
   createEffect(() => {
     void props.session.id; void serverID()
-    setState(undefined); setDetail(null); setDirty(false)
+    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle")
+    if (noteTimer) { clearTimeout(noteTimer); noteTimer = undefined }
     void load()
   })
   createEffect(() => {
     void serverID()
     const un = api().events.on("changed", (ev) => {
       const d = ev.data as { sessionID?: string }
-      if (d?.sessionID === props.session.id) scheduleLoad()
+      if (d?.sessionID === props.session.id) void load()
     })
     onCleanup(un)
   })
   // Cross-process: hooks may fire in another process; poll to pick up disk writes.
   createEffect(() => {
     void serverID(); void props.session.id
-    const t = setInterval(() => { void load() }, 2000)
-    onCleanup(() => clearInterval(t))
+    poll = setInterval(() => { void load() }, 2000)
+    onCleanup(() => { if (poll) clearInterval(poll) })
   })
-  onCleanup(() => { if (timer) clearTimeout(timer) })
+  onCleanup(() => { if (noteTimer) clearTimeout(noteTimer) })
 
   const fetchLogs = async () => {
     try {
@@ -128,84 +128,35 @@ function StudioView(props: { session: PanelProps["session"] }) {
       setLogs(r.logs); setDebug(r.debug)
     } catch (e) { setError(fmtErr(e)) }
   }
-  createEffect(() => {
-    if (tab() !== "log") return
-    void fetchLogs()
-    const iv = setInterval(() => void fetchLogs(), 1500)
-    onCleanup(() => clearInterval(iv))
-  })
 
-  const filteredRequests = () => {
-    const s = state()
-    if (!s) return []
-    const q = search().trim().toLowerCase()
-    return [...s.requests].reverse().filter((r) => {
-      if (kindFilter() !== "all" && r.kind !== kindFilter()) return false
-      if (!q) return true
-      return [r.model, r.kind, r.agent, r.requestID, r.format ?? ""].join(" ").toLowerCase().includes(q)
-    })
+  const flashCopied = (id: string) => { setCopied(id); setTimeout(() => setCopied(""), 1500) }
+  const copyText = async (id: string, text: string) => {
+    try { await navigator.clipboard.writeText(text); flashCopied(id) }
+    catch {
+      const ta = document.createElement("textarea")
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"
+      document.body.appendChild(ta); ta.select()
+      try { document.execCommand("copy"); flashCopied(id) } catch {}
+      document.body.removeChild(ta)
+    }
   }
-  const openRequest = async (r: RequestMeta) => {
-    setDetailID(r.requestID)
-    setDetailKind(r.type === "http" ? "http" : r.type === "compaction" ? "compaction" : "assembled")
+
+  const openDetail = async (r: RequestMeta) => {
+    if (details()[r.requestID]) return
     try {
-      if (r.type === "http") {
-        const res = (await api().getWire({ sessionID: props.session.id, wireID: r.requestID })) as any
-        setDetail(res.snapshot)
-      } else if (r.type === "assembled") {
-        const res = (await api().getRecord({ sessionID: props.session.id, requestID: r.requestID })) as any
-        setDetail(res.record)
-      } else {
-        setDetail({ requestID: r.requestID, at: r.at, kind: r.kind })
-      }
+      let data: any
+      if (r.type === "http") data = ((await api().getWire({ sessionID: props.session.id, wireID: r.requestID })) as any).snapshot
+      else if (r.type === "assembled") data = ((await api().getRecord({ sessionID: props.session.id, requestID: r.requestID })) as any).record
+      else data = { requestID: r.requestID, at: r.at, kind: r.kind }
+      setDetails((m) => ({ ...m, [r.requestID]: data }))
       setError("")
     } catch (e) { setError(fmtErr(e)) }
   }
-  const loadFull = async () => {
+  const loadFull = async (id: string) => {
     try {
-      const res = (await api().getWire({ sessionID: props.session.id, wireID: detailID(), maxBytes: FULL_BYTES })) as any
-      setDetail(res.snapshot)
+      const snap = ((await api().getWire({ sessionID: props.session.id, wireID: id, maxBytes: FULL_BYTES })) as any).snapshot
+      setDetails((m) => ({ ...m, [id]: snap }))
     } catch (e) { setError(fmtErr(e)) }
-  }
-  const copyDetail = async () => {
-    const text = JSON.stringify(detail(), null, 2)
-    const ok = () => { setCopied(true); setTimeout(() => setCopied(false), 1500) }
-    try { await navigator.clipboard.writeText(text); ok() }
-    catch {
-      const ta = document.createElement("textarea")
-      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"
-      document.body.appendChild(ta); ta.select()
-      try { document.execCommand("copy"); ok() } catch {}
-      document.body.removeChild(ta)
-    }
-  }
-
-  const logText = () => {
-    const d = debug()
-    const head = [
-      `${ctx.t("log.session")}: ${props.session.id}`,
-      `${ctx.t("log.target")}: ${serverID()}${props.session.server?.builtin ? ` (${ctx.t("log.builtin")})` : ""}`,
-      d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
-      d ? `${ctx.t("log.server")}: ${d.location} · v${d.appVersion} · inst=${d.instance}` : "",
-      d ? `${ctx.t("log.instances")}: ${(d.instances ?? []).map((x: any) => `${x.location}@${x.instance}`).join(" | ") || "(none)"}` : "",
-      d ? `store: ${d.storeRoot}` : "",
-      d && d.hookCounts.context === 0 ? ctx.t("log.hint") : "",
-    ].filter(Boolean)
-    const lines = [...logs()].reverse().map((l) =>
-      `${new Date(l.ts).toLocaleTimeString()} [${l.level}] ${l.event}${l.sessionID ? ` sid=${l.sessionID}` : ""}${l.detail ? ` — ${l.detail}` : ""}`)
-    return [...head, ...lines].join("\n")
-  }
-  const copyLog = async () => {
-    const text = logText()
-    const ok = () => { setCopied(true); setTimeout(() => setCopied(false), 1500) }
-    try { await navigator.clipboard.writeText(text); ok() }
-    catch {
-      const ta = document.createElement("textarea")
-      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"
-      document.body.appendChild(ta); ta.select()
-      try { document.execCommand("copy"); ok() } catch {}
-      document.body.removeChild(ta)
-    }
   }
 
   const toggleTurn = (t: Turn) => {
@@ -225,241 +176,247 @@ function StudioView(props: { session: PanelProps["session"] }) {
       setDirty(false); setError(""); await load()
     } catch (e) { setError(fmtErr(e)) }
   }
-  const saveNote = async (enabled?: boolean) => {
-    try {
-      await api().setNote({ sessionID: props.session.id, text: noteText(), enabled: enabled ?? noteEnabled() })
-      setNoteDirty(false); setError(""); await load()
-    } catch (e) { setError(fmtErr(e)) }
+  const discard = () => {
+    const s = state()
+    if (!s) return
+    setExcluded([...s.policy.excludedTurns]); setDisabled([...s.policy.disabledTools])
+    setOptionsText(JSON.stringify(s.policy.options ?? {}, null, 2)); setDirty(false)
   }
-  const copyNote = async () => {
-    const text = noteText()
-    const ok = () => { setCopied(true); setTimeout(() => setCopied(false), 1500) }
-    try { await navigator.clipboard.writeText(text); ok() }
-    catch {
-      const ta = document.createElement("textarea")
-      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"
-      document.body.appendChild(ta); ta.select()
-      try { document.execCommand("copy"); ok() } catch {}
-      document.body.removeChild(ta)
-    }
-  }
-  const reset = async () => {
+  const clearAll = async () => {
     await api().setPolicy({ sessionID: props.session.id, excludedTurns: [], disabledTools: [], options: {} })
     setDirty(false); await load()
   }
+  const policyActive = () => {
+    const s = state()
+    return !!s && (s.policy.excludedTurns.length > 0 || s.policy.disabledTools.length > 0 || Object.keys(s.policy.options ?? {}).length > 0)
+  }
+
+  const onNoteInput = (text: string) => {
+    setNoteText(text); setNoteEditing(true); setNoteSave("saving")
+    const sid = props.session.id
+    if (noteTimer) clearTimeout(noteTimer)
+    noteTimer = setTimeout(async () => {
+      noteTimer = undefined
+      if (sid !== props.session.id) return
+      try {
+        await api().setNote({ sessionID: sid, text })
+        setNoteSave("saved"); setNoteEditing(false); setError("")
+      } catch (e) { setNoteSave("idle"); setNoteEditing(false); setError(fmtErr(e)) }
+    }, 700)
+  }
+  const toggleNoteEnabled = (enabled: boolean) => {
+    setNoteEnabled(enabled)
+    void api().setNote({ sessionID: props.session.id, enabled }).catch((e) => setError(fmtErr(e)))
+  }
+
+  const filteredRequests = () => {
+    const s = state()
+    if (!s) return []
+    const q = search().trim().toLowerCase()
+    return [...s.requests].reverse().filter((r) => !q || [r.model, r.kind, r.agent, r.requestID, r.format ?? ""].join(" ").toLowerCase().includes(q))
+  }
   const isExcluded = (t: Turn) => excluded().includes(t.key) && !t.current
   const isDisabled = (t: Tool) => disabled().includes(t.name)
-  const kindTone = (k: string) => (k === "context" ? "#4caf7d" : k === "http" ? "#5b9dd9" : k === "compaction" ? "#e5a534" : "#888")
+
+  const logText = () => {
+    const d = debug()
+    const head = [
+      `${ctx.t("log.session")}: ${props.session.id}`,
+      d ? `${ctx.t("log.captured")}: ${d.capturedSessions.join(", ") || "(none)"} · hooks context=${d.hookCounts.context} http=${d.hookCounts["http.request"]} compaction=${d.hookCounts.compaction}` : "",
+      d ? `${ctx.t("log.server")}: ${d.location} · v${d.appVersion} · inst=${d.instance}` : "",
+      d ? `store: ${d.storeRoot}` : "",
+    ].filter(Boolean)
+    const lines = [...logs()].reverse().map((l) =>
+      `${new Date(l.ts).toLocaleTimeString()} [${l.level}] ${l.event}${l.sessionID ? ` sid=${l.sessionID}` : ""}${l.detail ? ` — ${l.detail}` : ""}`)
+    return [...head, ...lines].join("\n")
+  }
 
   return (
-    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", padding: "10px", "font-size": "12px", height: "100%", overflow: "auto" }}>
-      <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-        <button style={{ ...btn, ...(tab() === "requests" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("requests")}>{ctx.t("tab.requests")}</button>
-        <button style={{ ...btn, ...(tab() === "note" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("note")}>{ctx.t("tab.note")}</button>
-        <button style={{ ...btn, ...(tab() === "edit" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("edit")}>{ctx.t("tab.edit")}</button>
-        <button style={{ ...btn, ...(tab() === "log" ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setTab("log")}>{ctx.t("tab.log")}</button>
-        <button style={{ ...btn, "margin-left": "auto" }} onClick={() => (tab() === "log" ? void fetchLogs() : void load())}>{ctx.t("refresh")}</button>
+    <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "10px", "font-size": "12px", height: "100%", overflow: "auto" }}>
+      {/* Status header: no buttons, glanceable. */}
+      <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+        <span style={{ width: "8px", height: "8px", "border-radius": "50%", background: state()?.captured ? "#4caf7d" : "#e5a534", "flex-shrink": "0" }} />
+        <span style={{ "font-weight": "600" }}>
+          {state()?.captured ? `${ctx.t("status.captured")} ${state()!.requests.length} ${ctx.t("status.requests")}` : ctx.t("status.waiting")}
+        </span>
       </div>
       <div style={{ ...muted, "font-size": "11px" }}>{ctx.t("banner")}</div>
       <Show when={error()}>
-        <div style={{ color: "#e5534b", "white-space": "pre-wrap", "word-break": "break-word", "font-family": "monospace", "font-size": "11px", border, "border-radius": "6px", padding: "6px", "max-height": "200px", overflow: "auto" }}>{error()}</div>
+        <div style={{ color: "#e5534b", "white-space": "pre-wrap", "word-break": "break-word", "font-family": "monospace", "font-size": "11px", border, "border-radius": "6px", padding: "6px", "max-height": "160px", overflow: "auto" }}>{error()}</div>
       </Show>
 
       <Show when={state()} fallback={<div style={muted}>{ctx.t("waiting")}</div>}>
         {(s) => (
           <>
-            <Show when={tab() === "requests"}>
-              <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
-                <input
-                  value={search()}
-                  onInput={(e) => setSearch(e.currentTarget.value)}
-                  placeholder={ctx.t("req.search")}
-                  style={{ flex: "1", "min-width": "120px", "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "4px 8px" }}
-                />
-                <For each={["all", "context", "http", "compaction"] as const}>
-                  {(k) => (
-                    <button style={{ ...btn, ...(kindFilter() === k ? { background: "rgba(128,128,128,.2)" } : {}) }} onClick={() => setKindFilter(k)}>
-                      {k === "all" ? ctx.t("req.all") : k}
-                    </button>
-                  )}
-                </For>
-              </div>
-              <Show when={filteredRequests().length} fallback={<div style={muted}>{ctx.t("req.empty")}</div>}>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "max-height": "260px", overflow: "auto" }}>
-                  <For each={filteredRequests()}>
-                    {(r) => (
-                      <button
-                        style={{ ...btn, display: "flex", gap: "8px", "align-items": "center", "text-align": "left", ...(detailID() === r.requestID ? { "border-color": "#5b9dd9" } : {}) }}
-                        onClick={() => void openRequest(r)}
-                      >
-                        <span style={muted}>{new Date(r.at).toLocaleTimeString()}</span>
-                        <span style={badge(kindTone(r.kind))}>{r.kind}</span>
-                        <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{r.model || r.agent || "—"}</span>
-                        <span style={muted}>{r.messages}m</span>
-                        <span style={{ ...muted, "margin-left": "auto" }}>{fmtBytes(r.bytes)}</span>
-                        <Show when={r.body}><span style={badge(r.truncated ? "#e5a534" : "#4caf7d")}>{r.truncated ? ctx.t("req.truncated") : ctx.t("req.body")}</span></Show>
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <Show when={detail()}>
-                {(d) => (
-                  <div style={{ display: "flex", "flex-direction": "column", gap: "6px", border, "border-radius": "6px", padding: "8px" }}>
-                    <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-                      <span style={badge(kindTone(d().kind ?? detailKind()))}>{d().kind ?? detailKind()}</span>
-                      <span style={muted}>{d().model ?? ""} {d().agent ?? ""}</span>
-                      <button style={{ ...btn, "margin-left": "auto" }} onClick={() => void copyDetail()}>{ctx.t("req.copy")}</button>
-                      <Show when={copied()}><span style={{ color: "#4caf7d" }}>{ctx.t("req.copied")}</span></Show>
-                    </div>
-                    <Show when={detailKind() === "http"}>
-                      <div style={muted}>{d().url} · {d().summary?.messages ?? 0} msgs · {d().summary?.tools ?? 0} tools</div>
-                      <Show when={d().truncated}>
-                        <button style={{ ...btn, "border-color": "#e5a534" }} onClick={() => void loadFull()}>{ctx.t("req.loadfull")}</button>
-                      </Show>
-                      <details><summary style={{ cursor: "pointer" }}>{ctx.t("req.headers")}</summary><pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().headers, null, 2)}</pre></details>
-                      <div style={{ "font-weight": "600" }}>{ctx.t("req.bodytitle")}</div>
-                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", border, "border-radius": "6px", padding: "8px", "max-height": "360px", overflow: "auto" }}>{JSON.stringify(d().body, null, 2)}</pre>
-                    </Show>
-                    <Show when={detailKind() === "assembled"}>
-                      <div style={{ "font-weight": "600" }}>{ctx.t("req.system")}</div>
-                      <For each={d().system ?? []}>
-                        {(b: any) => (
-                          <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                            <summary style={{ cursor: "pointer" }}>{(b.text ?? "").slice(0, 60) || "(empty)"}</summary>
-                            <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{b.text}</pre>
-                          </details>
-                        )}
-                      </For>
-                      <div style={{ "font-weight": "600" }}>{ctx.t("req.messages")}</div>
-                      <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "max-height": "240px", overflow: "auto" }}>
-                        <For each={d().messages ?? []}>
-                          {(m: any) => (
-                            <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                              <summary style={{ cursor: "pointer" }}><span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span> {(Array.isArray(m.content) ? m.content.filter((p: any) => p.type === "text").map((p: any) => p.text).join(" ") : "").slice(0, 60)}</summary>
-                              <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{JSON.stringify(m.content, null, 2)}</pre>
-                            </details>
-                          )}
-                        </For>
-                      </div>
-                      <div style={{ "font-weight": "600" }}>{ctx.t("req.tools")}</div>
-                      <div style={muted}>{(d().tools ?? []).map((t: any) => t.name).join(", ") || "(none)"}</div>
-                      <div style={{ "font-weight": "600" }}>{ctx.t("req.options")}</div>
-                      <pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().options, null, 2)}</pre>
-                    </Show>
-                  </div>
-                )}
-              </Show>
-            </Show>
-
-            <Show when={tab() === "note"}>
-              <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
-                <label style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-                  <input type="checkbox" checked={noteEnabled()} onChange={(e) => { setNoteEnabled(e.currentTarget.checked); void saveNote(e.currentTarget.checked) }} />
-                  <span>{ctx.t("note.enabled")}</span>
-                </label>
-                <button style={{ ...btn, ...(noteDirty() ? { "border-color": "#e5a534" } : {}) }} onClick={() => void saveNote()}>{ctx.t("note.save")}</button>
-                <button style={btn} onClick={() => void copyNote()}>{ctx.t("note.copy")}</button>
-                <Show when={copied()}><span style={{ color: "#4caf7d" }}>{ctx.t("note.copied")}</span></Show>
-                <Show when={noteDirty()}><span style={{ color: "#e5a534" }}>{ctx.t("unapplied")}</span></Show>
-              </div>
-              <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>{ctx.t("note.hint")}</div>
-              <textarea
-                value={noteText()}
-                onInput={(e) => { setNoteText(e.currentTarget.value); setNoteDirty(true) }}
-                rows={12}
-                placeholder={ctx.t("note.placeholder")}
-                style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "8px", "min-height": "180px" }}
-              />
-              <div style={{ ...muted, "font-size": "11px", "word-break": "break-all" }}>{noteText().length} chars · {s().note?.path ?? ""}</div>
-            </Show>
-
-            <Show when={tab() === "edit"}>
-              <div style={{ display: "flex", gap: "6px" }}>
-                <button style={{ ...btn, ...(dirty() ? { "border-color": "#e5a534" } : {}) }} onClick={() => void apply()}>{ctx.t("apply")}</button>
-                <button style={btn} onClick={() => void reset()}>{ctx.t("reset")}</button>
-                <Show when={dirty()}><span style={{ color: "#e5a534", "align-self": "center" }}>{ctx.t("unapplied")}</span></Show>
-              </div>
-              <div style={{ "font-weight": "600" }}>{ctx.t("turns")}</div>
+            {/* Section 1: what will be sent next (inline editing). */}
+            <div style={card}>
+              <div style={sectionTitle}>{ctx.t("sec.next")}</div>
               <Show when={s().turns.length} fallback={<div style={muted}>{ctx.t("empty")}</div>}>
                 <For each={s().turns}>
                   {(t) => (
-                    <label style={{ display: "flex", gap: "6px", "align-items": "flex-start", opacity: t.current ? "0.75" : "1" }}>
-                      <input type="checkbox" checked={!isExcluded(t)} disabled={t.current} onChange={() => toggleTurn(t)} />
-                      <span style={{ "text-decoration": isExcluded(t) ? "line-through" : "none", opacity: isExcluded(t) ? "0.45" : "1", "word-break": "break-word" }}>
+                    <label style={{ display: "flex", gap: "6px", "align-items": "flex-start", cursor: t.current ? "default" : "pointer" }}>
+                      <input type="checkbox" checked={!isExcluded(t)} disabled={t.current} onChange={() => toggleTurn(t)} style={{ "margin-top": "2px" }} />
+                      <span style={{ "text-decoration": isExcluded(t) ? "line-through" : "none", opacity: isExcluded(t) ? "0.45" : "1", "word-break": "break-word", flex: "1" }}>
                         {t.preview}
                         <Show when={t.current}><span style={{ ...muted, "margin-left": "4px" }}>{ctx.t("current")}</span></Show>
                       </span>
-                      <span style={{ ...muted, "margin-left": "auto", "white-space": "nowrap" }}>{t.tokens}t</span>
+                      <span style={{ ...muted, "white-space": "nowrap" }}>{t.tokens}t</span>
                     </label>
                   )}
                 </For>
               </Show>
-              <div style={{ "font-weight": "600" }}>{ctx.t("tools")}</div>
-              <For each={s().tools}>
-                {(t) => (
-                  <label style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-                    <input type="checkbox" checked={!isDisabled(t)} onChange={() => toggleTool(t)} />
-                    <span style={{ opacity: isDisabled(t) ? "0.45" : "1" }}>{t.name}</span>
-                    <span style={{ ...muted, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{t.description}</span>
-                  </label>
+              <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px" }}>
+                <For each={s().tools}>
+                  {(t) => (
+                    <label title={t.description} style={{ display: "inline-flex", gap: "4px", "align-items": "center", border, "border-radius": "10px", padding: "1px 8px", cursor: "pointer", opacity: isDisabled(t) ? "0.4" : "1", "text-decoration": isDisabled(t) ? "line-through" : "none" }}>
+                      <input type="checkbox" checked={!isDisabled(t)} onChange={() => toggleTool(t)} style={{ width: "12px", height: "12px" }} />
+                      <span>{t.name}</span>
+                    </label>
+                  )}
+                </For>
+              </div>
+              <details>
+                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("system")} · {s().system.length}</summary>
+                <For each={s().system}>
+                  {(b) => (
+                    <details style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}>
+                      <summary style={{ cursor: "pointer" }}>{b.text.slice(0, 60) || "(empty)"} <span style={muted}>{b.tokens}t</span></summary>
+                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "240px", overflow: "auto" }}>{b.text}</pre>
+                    </details>
+                  )}
+                </For>
+              </details>
+              <details>
+                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("options")}</summary>
+                <textarea value={optionsText()} onInput={(e) => { setOptionsText(e.currentTarget.value); setDirty(true) }} rows={4}
+                  style={{ "font-family": "monospace", "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
+              </details>
+              <details>
+                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("note.title")}{noteText().trim() ? "" : ` · ${ctx.t("note.emptytag")}`}</summary>
+                <label style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px" }}>
+                  <input type="checkbox" checked={noteEnabled()} onChange={(e) => toggleNoteEnabled(e.currentTarget.checked)} />
+                  <span>{ctx.t("note.enabled")}</span>
+                  <span style={{ ...muted, "margin-left": "auto" }}>{noteSave() === "saving" ? ctx.t("note.saving") : noteSave() === "saved" ? ctx.t("note.autosaved") : ""}</span>
+                </label>
+                <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={5} placeholder={ctx.t("note.placeholder")}
+                  style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
+                <div style={{ ...muted, "font-size": "10px", "word-break": "break-all" }}>{noteText().length} chars · {s().note?.path ?? ""}</div>
+              </details>
+              {/* Action bar appears only when there is something to commit. */}
+              <Show when={dirty()}>
+                <div style={{ display: "flex", gap: "6px", "align-items": "center", "border-top": border, "padding-top": "6px" }}>
+                  <button style={primaryBtn} onClick={() => void apply()}>{ctx.t("apply")}</button>
+                  <button style={btn} onClick={discard}>{ctx.t("discard")}</button>
+                  <span style={{ ...muted, "margin-left": "auto" }}>{ctx.t("unapplied")}</span>
+                </div>
+              </Show>
+              <Show when={!dirty() && policyActive()}>
+                <div style={{ "border-top": border, "padding-top": "6px" }}>
+                  <button style={linkBtn} onClick={() => void clearAll()}>{ctx.t("clear")}</button>
+                </div>
+              </Show>
+            </div>
+
+            {/* Section 2: request history, each row expands inline. */}
+            <details open>
+              <summary style={{ cursor: "pointer", ...sectionTitle }}>{ctx.t("sec.history")} · {s().requests.length}</summary>
+              <input value={search()} onInput={(e) => setSearch(e.currentTarget.value)} placeholder={ctx.t("req.search")}
+                style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "4px 8px", width: "100%", "box-sizing": "border-box", margin: "6px 0" }} />
+              <Show when={filteredRequests().length} fallback={<div style={muted}>{ctx.t("req.empty")}</div>}>
+                <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+                  <For each={filteredRequests()}>
+                    {(r) => (
+                      <details style={{ border, "border-radius": "6px" }} onToggle={(e) => { if (e.currentTarget.open) void openDetail(r) }}>
+                        <summary style={{ cursor: "pointer", display: "flex", gap: "8px", "align-items": "center", padding: "4px 8px", "list-style": "none" }}>
+                          <span style={muted}>{new Date(r.at).toLocaleTimeString()}</span>
+                          <span style={badge(kindTone(r.kind))}>{r.kind}</span>
+                          <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap", flex: "1" }}>{r.model || r.agent || "—"}</span>
+                          <span style={muted}>{r.messages}m</span>
+                          <span style={muted}>{fmtBytes(r.bytes)}</span>
+                          <Show when={r.truncated}><span style={badge("#e5a534")}>{ctx.t("req.truncated")}</span></Show>
+                        </summary>
+                        <Show when={details()[r.requestID]}>
+                          {(d) => (
+                            <div style={{ padding: "6px 8px", "border-top": border, display: "flex", "flex-direction": "column", gap: "6px" }}>
+                              <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                                <button style={btn} onClick={() => void copyText(r.requestID, JSON.stringify(d(), null, 2))}>{ctx.t("req.copy")}</button>
+                                <Show when={copied() === r.requestID}><span style={{ color: "#4caf7d" }}>{ctx.t("req.copied")}</span></Show>
+                                <Show when={r.type === "http" && d().truncated}>
+                                  <button style={{ ...btn, "border-color": "#e5a534", "margin-left": "auto" }} onClick={() => void loadFull(r.requestID)}>{ctx.t("req.loadfull")}</button>
+                                </Show>
+                              </div>
+                              <Show when={r.type === "http"}>
+                                <div style={muted}>{d().url}</div>
+                                <details><summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.headers")}</summary><pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().headers, null, 2)}</pre></details>
+                                <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", border, "border-radius": "6px", padding: "8px", "max-height": "320px", overflow: "auto" }}>{JSON.stringify(d().body, null, 2)}</pre>
+                              </Show>
+                              <Show when={r.type === "assembled"}>
+                                <div style={{ "font-weight": "600" }}>{ctx.t("req.system")}</div>
+                                <For each={d().system ?? []}>
+                                  {(b: any) => (
+                                    <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
+                                      <summary style={{ cursor: "pointer" }}>{(b.text ?? "").slice(0, 60) || "(empty)"}</summary>
+                                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{b.text}</pre>
+                                    </details>
+                                  )}
+                                </For>
+                                <div style={{ "font-weight": "600" }}>{ctx.t("req.messages")}</div>
+                                <For each={d().messages ?? []}>
+                                  {(m: any) => (
+                                    <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
+                                      <summary style={{ cursor: "pointer" }}><span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span> {(Array.isArray(m.content) ? m.content.filter((p: any) => p.type === "text").map((p: any) => p.text).join(" ") : "").slice(0, 60)}</summary>
+                                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{JSON.stringify(m.content, null, 2)}</pre>
+                                    </details>
+                                  )}
+                                </For>
+                                <div style={{ "font-weight": "600" }}>{ctx.t("req.tools")}</div>
+                                <div style={muted}>{(d().tools ?? []).map((t: any) => t.name).join(", ") || "(none)"}</div>
+                                <div style={{ "font-weight": "600" }}>{ctx.t("req.options")}</div>
+                                <pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().options, null, 2)}</pre>
+                              </Show>
+                            </div>
+                          )}
+                        </Show>
+                      </details>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </details>
+
+            {/* Section 3: diagnostics, collapsed by default. */}
+            <details onToggle={(e) => { if (e.currentTarget.open) void fetchLogs() }}>
+              <summary style={{ cursor: "pointer", ...sectionTitle }}>{ctx.t("sec.diag")}</summary>
+              <Show when={debug()}>
+                {(d) => (
+                  <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap", "margin-top": "4px" }}>
+                    {ctx.t("log.captured")}: {d().capturedSessions.join(", ") || "(none)"} · hooks context={d().hookCounts.context} http={d().hookCounts["http.request"]} compaction={d().hookCounts.compaction}
+                    {"\n"}{ctx.t("log.server")}: {d().location} · v{d().appVersion} · inst={d().instance}
+                    {"\n"}store: {d().storeRoot}
+                  </div>
                 )}
-              </For>
-              <div style={{ "font-weight": "600" }}>{ctx.t("system")}</div>
-              <For each={s().system}>
-                {(b) => (
-                  <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                    <summary style={{ cursor: "pointer" }}>{b.text.slice(0, 60) || "(empty)"} <span style={muted}>{b.tokens}t</span></summary>
-                    <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "240px", overflow: "auto" }}>{b.text}</pre>
-                  </details>
-                )}
-              </For>
-              <div style={{ "font-weight": "600" }}>{ctx.t("options")}</div>
-              <textarea value={optionsText()} onInput={(e) => { setOptionsText(e.currentTarget.value); setDirty(true) }} rows={5}
-                style={{ "font-family": "monospace", "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px" }} />
-            </Show>
+              </Show>
+              <Show when={debug() && debug().hookCounts.context === 0}>
+                <div style={{ color: "#e5a534", "font-size": "11px", "white-space": "pre-wrap", border, "border-radius": "6px", padding: "6px", "margin-top": "4px" }}>{ctx.t("log.hint")}</div>
+              </Show>
+              <div style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px" }}>
+                <button style={btn} onClick={() => void copyText("log", logText())}>{ctx.t("log.copy")}</button>
+                <Show when={copied() === "log"}><span style={{ color: "#4caf7d" }}>{ctx.t("log.copied")}</span></Show>
+              </div>
+              <Show when={logs().length} fallback={<div style={{ ...muted, "margin-top": "4px" }}>{ctx.t("log.empty")}</div>}>
+                <div style={{ border, "border-radius": "6px", padding: "8px", "max-height": "320px", overflow: "auto", display: "flex", "flex-direction": "column", gap: "2px", "margin-top": "4px" }}>
+                  <For each={[...logs()].reverse()}>
+                    {(l) => (
+                      <div style={{ "font-family": "monospace", "font-size": "11px", "white-space": "pre-wrap", "word-break": "break-word", color: l.level === "error" ? "#e5534b" : l.level === "warn" ? "#e5a534" : "inherit" }}>
+                        {new Date(l.ts).toLocaleTimeString()} [{l.level}] {l.event}{l.sessionID ? ` sid=${l.sessionID}` : ""}{l.detail ? ` — ${l.detail}` : ""}
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </details>
           </>
         )}
-      </Show>
-
-      <Show when={tab() === "log"}>
-        <div style={{ ...muted, "font-size": "11px" }}>{ctx.t("log.session")}: {props.session.id}</div>
-        <div style={{ ...muted, "font-size": "11px" }}>{ctx.t("log.target")}: {serverID()}{props.session.server?.builtin ? ` (${ctx.t("log.builtin")})` : ""}</div>
-        <Show when={debug()}>
-          {(d) => (
-            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>
-              {ctx.t("log.captured")}: {d().capturedSessions.join(", ") || "(none)"} · hooks context={d().hookCounts.context} http={d().hookCounts["http.request"]} compaction={d().hookCounts.compaction}
-            </div>
-          )}
-        </Show>
-        <Show when={debug()}>
-          {(d) => (
-            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>{ctx.t("log.server")}: {d().location} · v{d().appVersion} · inst={d().instance}</div>
-          )}
-        </Show>
-        <Show when={debug()}>
-          {(d) => (
-            <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>{ctx.t("log.instances")}: {(d().instances ?? []).map((x: any) => `${x.location}@${x.instance}`).join(" | ") || "(none)"}</div>
-          )}
-        </Show>
-        <Show when={debug() && debug().hookCounts.context === 0}>
-          <div style={{ color: "#e5a534", "font-size": "11px", "white-space": "pre-wrap", border, "border-radius": "6px", padding: "6px" }}>{ctx.t("log.hint")}</div>
-        </Show>
-        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-          <button style={btn} onClick={() => void copyLog()}>{ctx.t("log.copy")}</button>
-          <Show when={copied()}><span style={{ color: "#4caf7d" }}>{ctx.t("log.copied")}</span></Show>
-        </div>
-        <Show when={logs().length} fallback={<div style={muted}>{ctx.t("log.empty")}</div>}>
-          <div style={{ border, "border-radius": "6px", padding: "8px", "max-height": "520px", overflow: "auto", display: "flex", "flex-direction": "column", gap: "2px" }}>
-            <For each={[...logs()].reverse()}>
-              {(l) => (
-                <div style={{ "font-family": "monospace", "font-size": "11px", "white-space": "pre-wrap", "word-break": "break-word", color: l.level === "error" ? "#e5534b" : l.level === "warn" ? "#e5a534" : "inherit" }}>
-                  {new Date(l.ts).toLocaleTimeString()} [{l.level}] {l.event}{l.sessionID ? ` sid=${l.sessionID}` : ""}{l.detail ? ` — ${l.detail}` : ""}
-                </div>
-              )}
-            </For>
-          </div>
-        </Show>
       </Show>
     </div>
   )
@@ -469,51 +426,41 @@ export default Plugin.define({
   i18n: {
     en: {
       "panel.title": "Context Editor",
-      "tab.requests": "Requests", "tab.edit": "Edit", "tab.log": "Log", "tab.note": "Note",
-      "note.enabled": "Auto-inject into every request", "note.save": "Save note", "note.copy": "Copy", "note.copied": "Copied",
-      "note.hint": "One Markdown note per session, stored outside your repo. While enabled it is appended as the LAST system block (<session-note>…</session-note>) of every model request; the AI can also edit it via the session_note tool.",
-      "note.placeholder": "Write a note for this session…",
-      "req.search": "Search model / kind / agent…", "req.all": "all",
-      "req.empty": "No requests captured yet. Send a message to trigger a model call.",
-      "req.body": "body", "req.truncated": "truncated", "req.loadfull": "Load complete entry",
-      "req.copy": "Copy JSON", "req.copied": "Copied",
-      "req.system": "System prompt", "req.messages": "Messages", "req.tools": "Tools", "req.options": "Options",
-      "req.headers": "Headers (redacted)", "req.bodytitle": "Raw request body",
-      "log.session": "This panel's session id", "log.captured": "Sessions with captured context",
-      "log.empty": "No log entries yet. Send a message, then check whether context.hook / http.hook appear here.",
-      "log.copy": "Copy log", "log.copied": "Copied", "log.server": "Server answering this panel",
-      "log.instances": "Loaded plugin instances (location@id)", "log.target": "RPC target (this session's server)",
-      "log.builtin": "desktop sidecar",
-      "log.hint": "No context hook has fired yet. Send a message in this session; captures are written to the per-user store and read back by whichever process answers this panel.",
+      "status.captured": "Captured", "status.requests": "requests", "status.waiting": "Waiting for the first model call…",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
-      refresh: "Refresh", apply: "Apply", reset: "Reset", unapplied: "unapplied changes",
+      "sec.next": "Next request", "sec.history": "Request history", "sec.diag": "Diagnostics",
       turns: "Turns", tools: "Tools", system: "System", options: "Options (JSON)", current: "(current turn)",
       empty: "No turns captured yet. Send a new message to trigger a model call.",
       waiting: "Waiting for a model call… send a message in this session to start capturing.",
+      apply: "Apply", discard: "Discard", clear: "Clear all edits", unapplied: "unapplied changes",
+      "note.title": "Session note", "note.emptytag": "empty", "note.enabled": "Auto-inject into every request",
+      "note.saving": "saving…", "note.autosaved": "auto-saved", "note.placeholder": "Write a note for this session…",
+      "req.search": "Search model / kind / agent…", "req.empty": "No requests captured yet. Send a message to trigger a model call.",
+      "req.truncated": "truncated", "req.loadfull": "Load full", "req.copy": "Copy", "req.copied": "Copied",
+      "req.system": "System prompt", "req.messages": "Messages", "req.tools": "Tools", "req.options": "Options",
+      "req.headers": "Headers (redacted)",
+      "log.copy": "Copy log", "log.copied": "Copied", "log.empty": "No log entries yet.",
+      "log.session": "Session", "log.captured": "Captured sessions", "log.server": "Server",
+      "log.hint": "No context hook has fired yet. Send a message in this session; captures are written to the per-user store and read back by whichever process answers this panel.",
     },
     zh: {
       "panel.title": "上下文编辑器",
-      "tab.requests": "请求", "tab.edit": "编辑", "tab.log": "日志", "tab.note": "笔记",
-      "note.enabled": "自动注入每次请求", "note.save": "保存笔记", "note.copy": "复制", "note.copied": "已复制",
-      "note.hint": "每会话一份 Markdown 笔记，存于仓库之外。开启后作为最后一个 system 块（<session-note>…</session-note>）附加到每次模型请求；AI 也可通过 session_note 工具编辑它。",
-      "note.placeholder": "为当前会话写点笔记…",
-      "req.search": "搜索模型 / 类型 / agent…", "req.all": "全部",
-      "req.empty": "尚未捕获到请求。发送一条消息触发模型调用。",
-      "req.body": "有body", "req.truncated": "截断", "req.loadfull": "加载完整条目",
-      "req.copy": "复制 JSON", "req.copied": "已复制",
-      "req.system": "System 提示", "req.messages": "消息", "req.tools": "工具", "req.options": "参数",
-      "req.headers": "请求头（已脱敏）", "req.bodytitle": "原始请求 body",
-      "log.session": "本面板的会话 id", "log.captured": "已捕获上下文的会话",
-      "log.empty": "暂无日志。发一条消息后看是否出现 context.hook / http.hook。",
-      "log.copy": "复制日志", "log.copied": "已复制", "log.server": "应答本面板的 server",
-      "log.instances": "已加载的插件实例（location@id）", "log.target": "RPC 目标（本会话所在 server）",
-      "log.builtin": "桌面自带",
-      "log.hint": "还没有 context 钩子触发。在本会话发一条消息；捕获会写入每用户存储目录，再由应答本面板的进程读回。",
+      "status.captured": "已捕获", "status.requests": "次请求", "status.waiting": "等待首次模型调用…",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
-      refresh: "刷新", apply: "应用", reset: "重置", unapplied: "有未应用的修改",
+      "sec.next": "下次发送", "sec.history": "请求历史", "sec.diag": "诊断",
       turns: "对话轮次", tools: "工具", system: "System", options: "参数（JSON）", current: "（当前轮）",
       empty: "尚未捕获到轮次。发送一条新消息触发模型调用。",
       waiting: "等待模型调用…请在会话中发送一条消息开始捕获。",
+      apply: "应用修改", discard: "放弃", clear: "清空全部编辑", unapplied: "有未应用的修改",
+      "note.title": "会话笔记", "note.emptytag": "空", "note.enabled": "自动注入每次请求",
+      "note.saving": "保存中…", "note.autosaved": "已自动保存", "note.placeholder": "为当前会话写点笔记…",
+      "req.search": "搜索模型 / 类型 / agent…", "req.empty": "尚未捕获到请求。发送一条消息触发模型调用。",
+      "req.truncated": "截断", "req.loadfull": "加载完整", "req.copy": "复制", "req.copied": "已复制",
+      "req.system": "System 提示", "req.messages": "消息", "req.tools": "工具", "req.options": "参数",
+      "req.headers": "请求头（已脱敏）",
+      "log.copy": "复制日志", "log.copied": "已复制", "log.empty": "暂无日志。",
+      "log.session": "会话", "log.captured": "已捕获会话", "log.server": "server",
+      "log.hint": "还没有 context 钩子触发。在本会话发一条消息；捕获会写入每用户存储目录，再由应答本面板的进程读回。",
     },
   },
   setup(ctx) {
