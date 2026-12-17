@@ -76,11 +76,23 @@ export default Plugin.define({
     const logs: LogEntry[] = []
     const hookCounts: Record<string, number> = { context: 0, "http.request": 0, compaction: 0 }
     const log = (level: LogEntry["level"], event: string, sessionID?: string, detail?: string) => {
-      logs.push({ ts: Date.now(), level, event, sessionID, detail })
+      // Omit undefined keys: the RPC output validator rejects non-JSON values
+      // (undefined) anywhere in the payload, e.g. logs[0].sessionID for "setup".
+      logs.push({
+        ts: Date.now(),
+        level,
+        event,
+        ...(sessionID !== undefined ? { sessionID } : {}),
+        ...(detail !== undefined ? { detail } : {}),
+      })
       while (logs.length > LOG_CAP) logs.shift()
     }
 
     const storageKey = (sessionID: string) => `policy/${sessionID}`
+
+    // Drop undefined-valued keys so RPC output stays pure JSON.
+    const cleanOptions = (o: Record<string, unknown>): Record<string, unknown> =>
+      Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined))
 
     async function loadPolicy(sessionID: string): Promise<Policy> {
       const hit = policies.get(sessionID)
@@ -127,7 +139,7 @@ export default Plugin.define({
             disabled: policy.disabledTools.includes(name),
           })),
           system: event.system.map((s) => ({ text: s.text, tokens: estimateTokens(s.text) })),
-          options: { ...event.options },
+          options: cleanOptions({ ...event.options }),
         })
 
         if (policy.excludedTurns.length || policy.disabledTools.length || Object.keys(policy.options).length) {
