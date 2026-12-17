@@ -7,6 +7,7 @@ import {
   listTurns,
   applyPolicy,
   healPolicy,
+  withNote,
   type SemanticContext,
   type SemanticMessage,
 } from "./policy.js"
@@ -69,6 +70,7 @@ export default Plugin.define({
             excludedTurns: stored.excludedTurns ?? [],
             disabledTools: stored.disabledTools ?? [],
             options: stored.options ?? {},
+            noteEnabled: stored.noteEnabled ?? true,
             updatedAt: stored.updatedAt ?? 0,
           }
         : emptyPolicy()
@@ -107,6 +109,14 @@ export default Plugin.define({
         log("info", "context.enter", sessionID)
         const policy = await loadPolicy(sessionID)
         const messages = event.messages as unknown as SemanticMessage[]
+        // Auto-inject the session note as the last system block (tail append keeps
+        // the preceding prefix cache intact). Recorded below so the UI shows it.
+        const note = store.readNote(sessionID)
+        const injected = withNote(event.system as any[], note, policy.noteEnabled)
+        if (injected.length !== (event.system as any[]).length) {
+          event.system = injected as unknown as typeof event.system
+          log("info", "note.inject", sessionID, `bytes=${note.length}`)
+        }
         const systemHash = store.writeSystem(sessionID, event.system as any)
         const messageHashes = store.writeMessages(sessionID, messages as any[])
         const requestID = rid()
@@ -241,6 +251,12 @@ export default Plugin.define({
           options: (view?.options ?? {}) as Record<string, unknown>,
           wire: wire as unknown as Record<string, unknown>[],
           requests: requests as unknown as Record<string, unknown>[],
+          note: {
+            text: store.readNote(sessionID),
+            enabled: policy.noteEnabled,
+            bytes: store.readNote(sessionID).length,
+            path: store.notePath(sessionID),
+          } as unknown as Record<string, unknown>,
         }
       },
 
@@ -252,6 +268,7 @@ export default Plugin.define({
           excludedTurns: [...excludedTurns],
           disabledTools: [...disabledTools],
           options: { ...options },
+          noteEnabled: (await loadPolicy(sessionID)).noteEnabled,
           updatedAt: Date.now(),
         }
         log("info", "rpc.setPolicy", sessionID, `exclude=${excludedTurns.length} disable=${disabledTools.length}`)
@@ -270,6 +287,22 @@ export default Plugin.define({
         await savePolicy(sessionID, policy)
         void emitChanged(sessionID)
         return { policy: policy as unknown as Record<string, unknown> }
+      },
+
+      setNote: async (input) => {
+        const { sessionID, text, enabled } = input as { sessionID: string; text?: string; enabled?: boolean }
+        if (text !== undefined) store.writeNote(sessionID, text)
+        if (enabled !== undefined) {
+          const prev = await loadPolicy(sessionID)
+          await savePolicy(sessionID, { ...prev, noteEnabled: enabled, updatedAt: Date.now() })
+        }
+        const policy = await loadPolicy(sessionID)
+        const cur = store.readNote(sessionID)
+        log("info", "rpc.setNote", sessionID, `bytes=${cur.length} enabled=${policy.noteEnabled}`)
+        void emitChanged(sessionID)
+        return {
+          note: { text: cur, enabled: policy.noteEnabled, bytes: cur.length, path: store.notePath(sessionID) } as unknown as Record<string, unknown>,
+        }
       },
 
       getWire: async (input, context) => {
@@ -333,6 +366,38 @@ export default Plugin.define({
         }
       },
     })
+
+    // --- AI-editable note tool: the model reads/writes the same per-session note ---
+    if (typeof ctx.tool?.transform === "function") {
+      await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "session_note",
+        description:
+          "Read or edit the persistent note of the CURRENT session. While enabled, the note is auto-injected as the last system block (<session-note>…</session-note>) of every model request. action=read views it, write replaces it, append adds a line, clear empties it. Persists across restarts; the user sees and edits the same note in the Context Editor panel.",
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["read", "write", "append", "clear"], description: "read | write | append | clear" },
+            text: { type: "string", description: "Note body for write, or the line for append. Ignored for read/clear." },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, toolCtx: any) => {
+          const sessionID = toolCtx.sessionID as string
+          const action = String(input?.action ?? "read")
+          const text = typeof input?.text === "string" ? input.text : ""
+          let next = store.readNote(sessionID)
+          if (action === "write") { store.writeNote(sessionID, text); next = text }
+          else if (action === "append") { next = store.appendNote(sessionID, text) }
+          else if (action === "clear") { store.writeNote(sessionID, ""); next = "" }
+          log("info", "tool.session_note", sessionID, `action=${action} bytes=${next.length}`)
+          void emitChanged(sessionID)
+          return { content: action === "read" ? (next || "(note is empty)") : `note ${action} ok (${next.length} chars):\n${next}` }
+        },
+      } as any)
+      })
+    }
 
     log("info", "setup", undefined, `hooks registered; rpc id=${PLUGIN_ID}; server=${location} v${appVersion} inst=${instance}; store=${store.STORE_ROOT}`)
     const notify = (sessionID: string) => void registration.events.emit("changed", { sessionID })
