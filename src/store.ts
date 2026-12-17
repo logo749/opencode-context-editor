@@ -1,0 +1,186 @@
+/**
+ * Disk-primary store (Windows-first). The hook-firing process appends; any
+ * process answering RPC reads the same per-user directory, so capture state
+ * never depends on which process/instance is alive. Modeled on
+ * opencode-prompt-logger: per-session ndjson + content-addressed body blobs,
+ * messages/system deduplicated by hash, bounded reads.
+ *
+ * Root: %LOCALAPPDATA%\opencode\context-editor (per-user). CE_STORE_DIR overrides
+ * for tests / non-Windows verification.
+ */
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs"
+import { join } from "node:path"
+import { homedir } from "node:os"
+import { createHash } from "node:crypto"
+import { gunzipSync, inflateSync, brotliDecompressSync } from "node:zlib"
+
+export const STORE_ROOT =
+  process.env.CE_STORE_DIR ??
+  join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "opencode", "context-editor")
+
+export const PREVIEW_BYTES = 2 * 1024 * 1024
+export const FULL_BYTES = 16 * 1024 * 1024
+export const WIRE_CAP = 32 * 1024 * 1024
+
+const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex")
+
+export function sessionDir(sid: string): string {
+  const safe = sid.replace(/[^a-zA-Z0-9_-]/g, "_")
+  return join(STORE_ROOT, "sessions", `${safe}-${sha(sid).slice(0, 8)}`)
+}
+function ensureSession(sid: string): string {
+  const d = sessionDir(sid)
+  mkdirSync(join(d, "bodies"), { recursive: true })
+  return d
+}
+function appendLine(file: string, obj: unknown) {
+  appendFileSync(file, JSON.stringify(obj) + "\n")
+}
+function readLines<T>(file: string): T[] {
+  try {
+    return readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => {
+        try {
+          return JSON.parse(l) as T
+        } catch {
+          return null
+        }
+      })
+      .filter((x): x is T => x !== null)
+  } catch {
+    return []
+  }
+}
+
+export interface SystemRec { v: 1; hash: string; system: Array<{ text: string; [k: string]: unknown }> }
+export interface MessageRec { v: 1; hash: string; message: any }
+export interface AssembledRec {
+  type: "assembled"; requestID: string; at: number; kind: string; sessionID: string
+  model: string; agent: string; tools: Array<{ name: string; description: string }>
+  systemHash: string; messageHashes: string[]; bytes: number; options: Record<string, unknown>
+}
+export interface HttpRec {
+  type: "http"; requestID: string; assembledID: string; at: number; kind: string; sessionID: string
+  url: string; model: string; format: string; lossless: boolean
+  bodyEncoding: string; contentType: string; wireBytes: number; bodyHash: string
+  headers: Record<string, string>; truncated: boolean
+  summary: { systemBlocks: number; messages: number; tools: number; tokens: number }
+}
+export type RequestRec = AssembledRec | HttpRec | { type: "compaction"; requestID: string; at: number; kind: "compaction"; sessionID: string }
+
+export function writeSystem(sid: string, system: Array<{ text: string; [k: string]: unknown }>): string {
+  const d = ensureSession(sid)
+  const hash = sha(JSON.stringify(system))
+  const file = join(d, "systems.ndjson")
+  const known = new Set(readLines<SystemRec>(file).map((r) => r.hash))
+  if (!known.has(hash)) appendLine(file, { v: 1, hash, system })
+  return hash
+}
+export function writeMessages(sid: string, messages: any[]): string[] {
+  const d = ensureSession(sid)
+  const file = join(d, "messages.ndjson")
+  const known = new Set(readLines<MessageRec>(file).map((r) => r.hash))
+  const hashes: string[] = []
+  for (const m of messages) {
+    const hash = sha(JSON.stringify(m))
+    hashes.push(hash)
+    if (!known.has(hash)) {
+      appendLine(file, { v: 1, hash, message: m })
+      known.add(hash)
+    }
+  }
+  return hashes
+}
+export function writeBody(sid: string, bytes: Buffer, encoding: string): { hash: string; truncated: boolean } {
+  const d = ensureSession(sid)
+  const truncated = bytes.length > WIRE_CAP
+  const blob = truncated ? bytes.subarray(0, WIRE_CAP) : bytes
+  const hash = sha(blob)
+  const file = join(d, "bodies", `${hash}.bin`)
+  if (!existsSync(file)) writeFileSync(file, blob)
+  return { hash, truncated }
+}
+export function recordAssembled(sid: string, rec: Omit<AssembledRec, "type" | "sessionID">) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "assembled", sessionID: sid, ...rec })
+}
+export function recordHttp(sid: string, rec: Omit<HttpRec, "type" | "sessionID">) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "http", sessionID: sid, ...rec })
+}
+export function recordCompaction(sid: string, requestID: string) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "compaction", sessionID: sid, requestID, at: Date.now(), kind: "compaction" })
+}
+export function readRequests(sid: string): RequestRec[] {
+  return readLines<RequestRec>(join(sessionDir(sid), "requests.ndjson"))
+}
+export function readSystem(sid: string, hash: string): SystemRec["system"] {
+  return readLines<SystemRec>(join(sessionDir(sid), "systems.ndjson")).find((r) => r.hash === hash)?.system ?? []
+}
+export function readMessages(sid: string, hashes: string[]): any[] {
+  const map = new Map(readLines<MessageRec>(join(sessionDir(sid), "messages.ndjson")).map((r) => [r.hash, r.message]))
+  return hashes.map((h) => map.get(h)).filter((m) => m !== undefined)
+}
+export function readBody(sid: string, hash: string, encoding: string, maxBytes: number): { body: unknown; truncated: boolean; fullBytes: number; moreAvailable: boolean } {
+  const file = join(sessionDir(sid), "bodies", `${hash}.bin`)
+  let raw: Buffer
+  try {
+    raw = readFileSync(file)
+  } catch {
+    return { body: undefined, truncated: true, fullBytes: 0, moreAvailable: false }
+  }
+  let decoded: Buffer = raw
+  try {
+    if (encoding === "gzip") decoded = gunzipSync(raw)
+    else if (encoding === "deflate") decoded = inflateSync(raw)
+    else if (encoding === "br") decoded = brotliDecompressSync(raw)
+  } catch {
+    decoded = raw
+  }
+  const fullBytes = decoded.length
+  const slice = decoded.subarray(0, maxBytes)
+  const truncated = fullBytes > maxBytes
+  let body: unknown
+  try {
+    body = JSON.parse(slice.toString("utf8"))
+  } catch {
+    body = { _raw: slice.toString("utf8") }
+  }
+  return { body, truncated, fullBytes, moreAvailable: truncated && maxBytes < FULL_BYTES }
+}
+
+export function readPolicy(sid: string): any | null {
+  try {
+    return JSON.parse(readFileSync(join(sessionDir(sid), "policy.json"), "utf8"))
+  } catch {
+    return null
+  }
+}
+export function writePolicy(sid: string, p: unknown) {
+  writeFileSync(join(ensureSession(sid), "policy.json"), JSON.stringify(p))
+}
+
+export function appendLog(entry: unknown) {
+  mkdirSync(STORE_ROOT, { recursive: true })
+  appendLine(join(STORE_ROOT, "logs.ndjson"), entry)
+}
+export function readLogs(cap: number): any[] {
+  return readLines<any>(join(STORE_ROOT, "logs.ndjson")).slice(-cap)
+}
+export function appendInstance(rec: unknown) {
+  mkdirSync(STORE_ROOT, { recursive: true })
+  appendLine(join(STORE_ROOT, "instances.ndjson"), rec)
+}
+export function readInstances(cap: number): any[] {
+  return readLines<any>(join(STORE_ROOT, "instances.ndjson")).slice(-cap)
+}
+export function capturedSessions(): string[] {
+  try {
+    return readdirSync(join(STORE_ROOT, "sessions"))
+      .filter((d) => existsSync(join(STORE_ROOT, "sessions", d, "requests.ndjson")))
+      .map((d) => d)
+  } catch {
+    return []
+  }
+}

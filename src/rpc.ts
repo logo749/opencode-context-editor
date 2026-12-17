@@ -26,8 +26,9 @@ export const ContextEditor = Rpc.define({
           system: { type: "array", items: obj },
           options: obj,
           wire: { type: "array", items: obj },
+          requests: { type: "array", items: obj },
         },
-        required: ["captured", "policy", "turns", "tools", "system", "options", "wire"],
+        required: ["captured", "policy", "turns", "tools", "system", "options", "wire", "requests"],
       },
     },
     /** Replace the session policy. Server validates, heals stale keys, protects the current turn. */
@@ -49,11 +50,11 @@ export const ContextEditor = Rpc.define({
         required: ["policy"],
       },
     },
-    /** One captured wire request in full: redacted headers, raw body, IR summary. */
+    /** One captured wire request in full: redacted headers, raw body, IR summary. Bounded read. */
     getWire: {
       input: {
         type: "object",
-        properties: { sessionID: str, wireID: str },
+        properties: { sessionID: str, wireID: str, maxBytes: { type: "number" } },
         required: ["sessionID", "wireID"],
         additionalProperties: false,
       },
@@ -67,6 +68,28 @@ export const ContextEditor = Rpc.define({
           type: "object",
           properties: { wireID: str },
           required: ["wireID"],
+          additionalProperties: false,
+        },
+      },
+    },
+    /** One assembled request reconstructed from hashes: system, messages, tools, options. */
+    getRecord: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, requestID: str },
+        required: ["sessionID", "requestID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { record: obj },
+        required: ["record"],
+      },
+      errors: {
+        not_found: {
+          type: "object",
+          properties: { requestID: str },
+          required: ["requestID"],
           additionalProperties: false,
         },
       },
