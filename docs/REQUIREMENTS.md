@@ -61,9 +61,9 @@
 
 ## 九、界面（UI）
 
-33. REQ-UI-01【Ubiquitous】✅ 系统应以 GUI 侧边面板提供 Requests / Note / Edit / Log 四个页签：Requests 为请求列表+详情（搜索、kind 过滤、复制 JSON、有界 body 预览/加载完整）；Note 为会话笔记编辑/保存/复制/自动注入开关；Edit 为轮次勾选、工具开关、system 全文、参数 JSON 编辑；Log 为诊断日志。
-34. REQ-UI-02【WHEN】✅ 当用户切换会话时，面板应响应式更新为新会话数据，不残留旧状态。
-35. REQ-UI-03【WHEN】✅ 当用户点击"应用"时策略才生效；禁止逐次勾选即时生效，以限制前缀缓存失效次数。
+33. REQ-UI-01【Ubiquitous】✅ 系统应以 GUI 侧边**单页**面板（无页签）提供三个分区：「下次发送」内联编辑轮次/工具/System/参数/笔记；「请求历史」逐行内联展开详情（搜索、复制 JSON、有界 body 预览/加载完整）；「诊断」默认折叠展示日志与钩子计数。顶部以状态点+捕获计数 glanceable 呈现。静止态不含命令按钮（仅勾选框/折叠箭头/文字链）；「应用修改/放弃」条仅在有未提交编辑时出现，"清空全部编辑"文字链仅在有生效策略时出现。
+34. REQ-UI-02【WHEN】✅ 当用户切换会话时，面板应响应式更新为新会话数据，不残留旧状态，并取消未决的笔记保存计时器。
+35. REQ-UI-03【WHEN】✅ 当用户点击"应用修改"时策略才生效；禁止逐次勾选即时生效，以限制前缀缓存失效次数。笔记输入则防抖（≈700ms）自动保存并显示"保存中/已自动保存"，无独立保存按钮。
 36. REQ-UI-04【WHERE】🔜 在大屏场景下提供全屏 overlay 入口。
 
 ## 十、安全与性能（SAFE）
@@ -95,7 +95,7 @@
 49. REQ-NOTE-01【Ubiquitous】✅ 系统应为每个会话维护一份 Markdown 笔记（`note.md`），存于 per-user 状态目录、仓库之外，跨重启持久。
 50. REQ-NOTE-02【WHILE】✅ 在笔记非空且自动注入开启期间，系统应在 `context` 钩子中把笔记作为**最后一个 system 块**（`<session-note>…</session-note>`）附加到每次模型请求；尾部追加以保持前缀缓存不变。
 51. REQ-NOTE-03【IF-THEN】✅ 若笔记为空/纯空白或自动注入关闭，则系统应不注入任何 system 块（no-op）。
-52. REQ-NOTE-04【WHEN】✅ 当用户在 Note 页签保存/开关时，系统应经 RPC `setNote` 写盘并广播变更；GUI 与 AI 看到同一份笔记。
+52. REQ-NOTE-04【WHEN】✅ 当用户在笔记区输入（防抖自动保存）或切换自动注入时，系统应经 RPC `setNote` 写盘并广播变更；GUI 与 AI 看到同一份笔记。
 53. REQ-NOTE-05【Ubiquitous】✅ 系统应注册 `session_note` 工具（action=read/write/append/clear），使 AI 能读写当前会话笔记；工具以 `toolCtx.sessionID` 定位会话，写后广播变更。
 54. REQ-NOTE-06【IF-THEN】✅ 若运行环境不提供 `ctx.tool.transform`，系统应跳过工具注册而不影响捕获与注入（guard）。
 55. REQ-NOTE-07【WHEN】✅ 当笔记被注入时，系统应记录 `note.inject` 日志并在装配快照中保留该 system 块，供 Requests 详情查看。
