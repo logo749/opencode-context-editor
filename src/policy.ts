@@ -235,3 +235,23 @@ export function contextLimit(model: string): number | undefined {
 
 /** Bloat threshold (tokens added in one step) for the ⚡ marker, magpie-style. */
 export const BLOAT_DELTA = 15_000
+
+/** Surgical note edit, mirroring the built-in edit tool: exact old→new replacement.
+ *  Requires a non-empty old_text that occurs exactly once (or replace_all for every
+ *  occurrence). Returns the untouched text plus an error when the match is missing
+ *  or ambiguous, so callers never clobber a note on a bad match. */
+export function editNoteText(
+  cur: string,
+  oldText: string,
+  newText: string,
+  replaceAll = false,
+): { ok: boolean; next: string; matches: number; error?: string } {
+  if (!oldText) return { ok: false, next: cur, matches: 0, error: "old_text must be non-empty" }
+  const matches = cur.split(oldText).length - 1
+  if (matches === 0) return { ok: false, next: cur, matches: 0, error: "old_text not found in note" }
+  if (matches > 1 && !replaceAll)
+    return { ok: false, next: cur, matches, error: `old_text matches ${matches} times; add surrounding context or set replace_all` }
+  const i = cur.indexOf(oldText)
+  const next = replaceAll ? cur.split(oldText).join(newText) : cur.slice(0, i) + newText + cur.slice(i + oldText.length)
+  return { ok: true, next, matches }
+}

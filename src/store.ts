@@ -13,6 +13,7 @@ import { join } from "node:path"
 import { homedir } from "node:os"
 import { createHash } from "node:crypto"
 import { gunzipSync, inflateSync, brotliDecompressSync } from "node:zlib"
+import { editNoteText } from "./policy.js"
 
 export const STORE_ROOT =
   process.env.CE_STORE_DIR ??
@@ -220,6 +221,13 @@ export function appendNote(sid: string, name: string, line: string): string {
   const next = cur.length === 0 || cur.endsWith("\n") ? cur + line + "\n" : cur + "\n" + line + "\n"
   writeNote(sid, name, next)
   return next
+}
+/** Surgical middle-of-note edit (old→new). Only writes when the match is unambiguous. */
+export function editNote(sid: string, name: string, oldText: string, newText: string, replaceAll = false) {
+  const cur = readNote(sid, name)
+  const r = editNoteText(cur, oldText, newText, replaceAll)
+  if (r.ok) writeNote(sid, name, r.next)
+  return r
 }
 export function deleteNote(sid: string, name: string): boolean {
   try {
