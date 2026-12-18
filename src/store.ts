@@ -1,193 +1,280 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+/**
+ * Disk-primary store (Windows-first). The hook-firing process appends; any
+ * process answering RPC reads the same per-user directory, so capture state
+ * never depends on which process/instance is alive. Modeled on
+ * opencode-prompt-logger: per-session ndjson + content-addressed body blobs,
+ * messages/system deduplicated by hash, bounded reads.
+ *
+ * Root: %LOCALAPPDATA%\opencode\context-editor (per-user). CE_STORE_DIR overrides
+ * for tests / non-Windows verification.
+ */
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, renameSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
+import { homedir } from "node:os"
 import { createHash } from "node:crypto"
+import { gunzipSync, inflateSync, brotliDecompressSync } from "node:zlib"
+import { editNoteText } from "./policy.js"
 
-// Durable per-user store. The GUI may be served by a DIFFERENT process than the
-// one whose hooks fire (desktop spawns several opencode servers; only some load
-// the plugin). Disk is the cross-process bus: any process that loaded the plugin
-// can read what another process wrote. Windows: %LOCALAPPDATA%\opencode\context-editor.
-export const STORE_ROOT = process.env.CE_STORE_DIR
-  ?? join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "opencode", "context-editor")
+export const STORE_ROOT =
+  process.env.CE_STORE_DIR ??
+  join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "opencode", "context-editor")
 
-const MAX_RECORDS = 400
-const MAX_WIRE_BYTES = 256 * 1024 // cap stored wire body; full body re-fetchable live
-const MAX_LOG = 500
+export const PREVIEW_BYTES = 2 * 1024 * 1024
+export const FULL_BYTES = 16 * 1024 * 1024
+export const WIRE_CAP = 32 * 1024 * 1024
 
-export interface Policy { excludedTurns: string[]; disabledTools: string[]; options: Record<string, unknown>; noteEnabled?: boolean; updatedAt: number }
-export interface NoteRec { name: string; text: string; enabled: boolean; bytes: number; path: string }
+const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex")
+
+export function sessionDir(sid: string): string {
+  const safe = sid.replace(/[^a-zA-Z0-9_-]/g, "_")
+  return join(STORE_ROOT, "sessions", `${safe}-${sha(sid).slice(0, 8)}`)
+}
+function ensureSession(sid: string): string {
+  const d = sessionDir(sid)
+  mkdirSync(join(d, "bodies"), { recursive: true })
+  return d
+}
+function appendLine(file: string, obj: unknown) {
+  appendFileSync(file, JSON.stringify(obj) + "\n")
+}
+function readLines<T>(file: string): T[] {
+  try {
+    return readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => {
+        try {
+          return JSON.parse(l) as T
+        } catch {
+          return null
+        }
+      })
+      .filter((x): x is T => x !== null)
+  } catch {
+    return []
+  }
+}
+
+export interface SystemRec { v: 1; hash: string; system: Array<{ text: string; [k: string]: unknown }> }
+export interface MessageRec { v: 1; hash: string; message: any }
 export interface AssembledRec {
-  requestID: string; sessionID: string; at: number; model: string; agent?: string
-  system: Array<{ text: string; tokens: number }>
-  messages: any[]
-  tools: Array<{ name: string; description: string; schema?: unknown }>
-  options: Record<string, unknown>
-  bytes: number
+  type: "assembled"; requestID: string; at: number; kind: string; sessionID: string
+  model: string; agent: string; tools: Array<{ name: string; description: string; schema?: unknown }>
+  systemHash: string; messageHashes: string[]; bytes: number; options: Record<string, unknown>
+  comp?: { system: number; tools: number; history: number; toolResults: number; total: number }
 }
-export interface CompactionRec { requestID: string; sessionID: string; at: number; kind: "compaction"; strategy?: string; messages?: any[]; bytes: number }
-export interface WireRec {
-  wireID: string; sessionID: string; assembledID?: string; at: number
-  url: string; method: string; headers: Record<string, string>
-  format: "anthropic" | "openai" | "gemini" | "unknown"; model: string
-  body: any; lossless: boolean; wireBytes: number; truncated: boolean
+export interface HttpRec {
+  type: "http"; requestID: string; assembledID: string; at: number; kind: string; sessionID: string
+  url: string; model: string; format: string; lossless: boolean
+  bodyEncoding: string; contentType: string; wireBytes: number; bodyHash: string
+  headers: Record<string, string>; truncated: boolean
+  summary: { systemBlocks: number; messages: number; tools: number; tokens: number }
 }
-export interface LogEntry { ts: number; level: "info" | "warn" | "error"; event: string; sessionID?: string; detail?: string }
+export type RequestRec = AssembledRec | HttpRec | { type: "compaction"; requestID: string; at: number; kind: "compaction"; sessionID: string }
 
-const SAFE = /[^a-zA-Z0-9._-]/g
-export function safeName(name: string): string {
-  const cleaned = name.trim().replace(SAFE, "_").replace(/^_+|_+$/g, "").slice(0, 64)
-  return cleaned || "default"
+export function writeSystem(sid: string, system: Array<{ text: string; [k: string]: unknown }>): string {
+  const d = ensureSession(sid)
+  const hash = sha(JSON.stringify(system))
+  const file = join(d, "systems.ndjson")
+  const known = new Set(readLines<SystemRec>(file).map((r) => r.hash))
+  if (!known.has(hash)) appendLine(file, { v: 1, hash, system })
+  return hash
 }
-
-export class Store {
-  readonly root: string
-  constructor(root: string = STORE_ROOT) {
-    this.root = root
-    mkdirSync(root, { recursive: true })
+export function writeMessages(sid: string, messages: any[]): string[] {
+  const d = ensureSession(sid)
+  const file = join(d, "messages.ndjson")
+  const known = new Set(readLines<MessageRec>(file).map((r) => r.hash))
+  const hashes: string[] = []
+  for (const m of messages) {
+    const hash = sha(JSON.stringify(m))
+    hashes.push(hash)
+    if (!known.has(hash)) {
+      appendLine(file, { v: 1, hash, message: m })
+      known.add(hash)
+    }
   }
-  private sessionDir(sid: string): string {
-    const h = createHash("sha256").update(sid).digest("hex").slice(0, 8)
-    const d = join(this.root, "sessions", `${safeName(sid)}-${h}`)
-    mkdirSync(d, { recursive: true })
-    return d
+  return hashes
+}
+export function writeBody(sid: string, bytes: Buffer, encoding: string): { hash: string; truncated: boolean } {
+  const d = ensureSession(sid)
+  const truncated = bytes.length > WIRE_CAP
+  const blob = truncated ? bytes.subarray(0, WIRE_CAP) : bytes
+  const hash = sha(blob)
+  const file = join(d, "bodies", `${hash}.bin`)
+  if (!existsSync(file)) writeFileSync(file, blob)
+  return { hash, truncated }
+}
+export function recordAssembled(sid: string, rec: Omit<AssembledRec, "type" | "sessionID">) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "assembled", sessionID: sid, ...rec })
+}
+export function recordHttp(sid: string, rec: Omit<HttpRec, "type" | "sessionID">) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "http", sessionID: sid, ...rec })
+}
+export function recordCompaction(sid: string, requestID: string) {
+  appendLine(join(ensureSession(sid), "requests.ndjson"), { type: "compaction", sessionID: sid, requestID, at: Date.now(), kind: "compaction" })
+}
+export function readRequests(sid: string): RequestRec[] {
+  return readLines<RequestRec>(join(sessionDir(sid), "requests.ndjson"))
+}
+export function readSystem(sid: string, hash: string): SystemRec["system"] {
+  return readLines<SystemRec>(join(sessionDir(sid), "systems.ndjson")).find((r) => r.hash === hash)?.system ?? []
+}
+export function readMessages(sid: string, hashes: string[]): any[] {
+  const map = new Map(readLines<MessageRec>(join(sessionDir(sid), "messages.ndjson")).map((r) => [r.hash, r.message]))
+  return hashes.map((h) => map.get(h)).filter((m) => m !== undefined)
+}
+export function readBody(sid: string, hash: string, encoding: string, maxBytes: number): { body: unknown; truncated: boolean; fullBytes: number; moreAvailable: boolean } {
+  const file = join(sessionDir(sid), "bodies", `${hash}.bin`)
+  let raw: Buffer
+  try {
+    raw = readFileSync(file)
+  } catch {
+    return { body: undefined, truncated: true, fullBytes: 0, moreAvailable: false }
   }
-  private requestsFile(sid: string): string { return join(this.sessionDir(sid), "requests.ndjson") }
-  private policyFile(sid: string): string { return join(this.sessionDir(sid), "policy.json") }
-  private notesDir(sid: string): string { const d = join(this.sessionDir(sid), "notes"); mkdirSync(d, { recursive: true }); return d }
-  private noteFile(sid: string, name: string): string { return join(this.notesDir(sid), `${safeName(name)}.md`) }
-  private metaFile(sid: string): string { return join(this.notesDir(sid), "_meta.json") }
-  private logFile(): string { return join(this.root, "plugin.log.ndjson") }
-  private metaFileGlobal(): string { return join(this.root, "instance.json") }
-
-  appendRecord(sid: string, rec: AssembledRec | CompactionRec | WireRec): void {
-    const f = this.requestsFile(sid)
-    appendFileSync(f, JSON.stringify(rec) + "\n", "utf8")
-    // trim to MAX_RECORDS lines occasionally
-    try {
-      const lines = readFileSync(f, "utf8").split("\n").filter(Boolean)
-      if (lines.length > MAX_RECORDS + 50) writeFileSync(f, lines.slice(-MAX_RECORDS).join("\n") + "\n", "utf8")
-    } catch {}
+  let decoded: Buffer = raw
+  try {
+    if (encoding === "gzip") decoded = gunzipSync(raw)
+    else if (encoding === "deflate") decoded = inflateSync(raw)
+    else if (encoding === "br") decoded = brotliDecompressSync(raw)
+  } catch {
+    decoded = raw
   }
-  readRecords(sid: string): Array<AssembledRec | CompactionRec | WireRec> {
-    const f = this.requestsFile(sid)
-    if (!existsSync(f)) return []
-    try {
-      return readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-    } catch { return [] }
+  const fullBytes = decoded.length
+  const slice = decoded.subarray(0, maxBytes)
+  const truncated = fullBytes > maxBytes
+  let body: unknown
+  try {
+    body = JSON.parse(slice.toString("utf8"))
+  } catch {
+    body = { _raw: slice.toString("utf8") }
   }
-  getRecord(sid: string, requestID: string): AssembledRec | CompactionRec | undefined {
-    return this.readRecords(sid).find((r) => (r as any).requestID === requestID && (r as any).type !== "http") as any
-  }
-  getWire(sid: string, wireID: string): WireRec | undefined {
-    return this.readRecords(sid).find((r) => (r as any).wireID === wireID) as any
-  }
-
-  getPolicy(sid: string): Policy {
-    try {
-      const p = JSON.parse(readFileSync(this.policyFile(sid), "utf8"))
-      return { excludedTurns: p.excludedTurns ?? [], disabledTools: p.disabledTools ?? [], options: p.options ?? {}, noteEnabled: p.noteEnabled, updatedAt: p.updatedAt ?? 0 }
-    } catch { return { excludedTurns: [], disabledTools: [], options: {}, updatedAt: 0 } }
-  }
-  setPolicy(sid: string, patch: Partial<Policy>): Policy {
-    const cur = this.getPolicy(sid)
-    const next: Policy = { ...cur, ...patch, updatedAt: Date.now() }
-    writeFileSync(this.policyFile(sid), JSON.stringify(next, null, 2), "utf8")
-    return next
-  }
-
-  // ---- multi-note ----
-  private readMeta(sid: string): Record<string, { enabled: boolean }> {
-    try { return JSON.parse(readFileSync(this.metaFile(sid), "utf8")) ?? {} } catch { return {} }
-  }
-  private writeMeta(sid: string, m: Record<string, { enabled: boolean }>): void {
-    writeFileSync(this.metaFile(sid), JSON.stringify(m, null, 2), "utf8")
-  }
-  listNotes(sid: string): NoteRec[] {
-    const dir = this.notesDir(sid)
-    const meta = this.readMeta(sid)
-    let files: string[] = []
-    try { files = readdirSync(dir).filter((f) => f.endsWith(".md")) } catch {}
-    return files.sort().map((f) => {
-      const name = f.slice(0, -3)
-      const p = join(dir, f)
-      let text = ""
-      try { text = readFileSync(p, "utf8") } catch {}
-      return { name, text, enabled: meta[name]?.enabled ?? true, bytes: Buffer.byteLength(text, "utf8"), path: p }
-    })
-  }
-  getNote(sid: string, name?: string): NoteRec | undefined {
-    const all = this.listNotes(sid)
-    if (!all.length) return undefined
-    if (!name) return all[0]
-    return all.find((n) => n.name === safeName(name))
-  }
-  setNote(sid: string, name: string | undefined, text: string | undefined, enabled: boolean | undefined): NoteRec {
-    const target = safeName(name ?? this.getNote(sid)?.name ?? "default")
-    const p = this.noteFile(sid, target)
-    if (text !== undefined) writeFileSync(p, text, "utf8")
-    else if (!existsSync(p)) writeFileSync(p, "", "utf8")
-    const meta = this.readMeta(sid)
-    const cur = meta[target] ?? { enabled: true }
-    if (enabled !== undefined) cur.enabled = enabled
-    meta[target] = cur
-    this.writeMeta(sid, meta)
-    const body = readFileSync(p, "utf8")
-    return { name: target, text: body, enabled: cur.enabled, bytes: Buffer.byteLength(body, "utf8"), path: p }
-  }
-  deleteNote(sid: string, name: string): boolean {
-    const target = safeName(name)
-    const p = this.noteFile(sid, target)
-    let ok = false
-    try { if (existsSync(p)) { rmSync(p); ok = true } } catch {}
-    const meta = this.readMeta(sid)
-    if (meta[target]) { delete meta[target]; this.writeMeta(sid, meta) }
-    return ok
-  }
-  renameNote(sid: string, from: string, to: string): { ok: boolean; name: string; error?: string } {
-    const src = safeName(from)
-    const dst = safeName(to)
-    if (src === dst) return { ok: true, name: dst }
-    const sp = this.noteFile(sid, src)
-    const dp = this.noteFile(sid, dst)
-    if (!existsSync(sp)) return { ok: false, name: src, error: "source not found" }
-    if (existsSync(dp)) return { ok: false, name: dst, error: "target exists" }
-    try {
-      renameSync(sp, dp)
-      const meta = this.readMeta(sid)
-      if (meta[src]) { meta[dst] = meta[src]; delete meta[src]; this.writeMeta(sid, meta) }
-      return { ok: true, name: dst }
-    } catch (e) { return { ok: false, name: src, error: String(e) } }
-  }
-  /** Enabled notes concatenated, for injection into outgoing messages. */
-  enabledNotesText(sid: string): string {
-    return this.listNotes(sid).filter((n) => n.enabled && n.text.trim()).map((n) => `## ${n.name}\n${n.text}`).join("\n\n")
-  }
-
-  log(e: Omit<LogEntry, "ts">): void {
-    try {
-      appendFileSync(this.logFile(), JSON.stringify({ ts: Date.now(), ...e }) + "\n", "utf8")
-      const lines = readFileSync(this.logFile(), "utf8").split("\n").filter(Boolean)
-      if (lines.length > MAX_LOG + 50) writeFileSync(this.logFile(), lines.slice(-MAX_LOG).join("\n") + "\n", "utf8")
-    } catch {}
-  }
-  readLog(limit = 200): LogEntry[] {
-    try {
-      const lines = readFileSync(this.logFile(), "utf8").split("\n").filter(Boolean)
-      return lines.slice(-limit).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-    } catch { return [] }
-  }
-  writeInstance(meta: Record<string, unknown>): void {
-    try { writeFileSync(this.metaFileGlobal(), JSON.stringify({ ...meta, ts: Date.now() }, null, 2), "utf8") } catch {}
-  }
-  readInstance(): Record<string, unknown> | undefined {
-    try { return JSON.parse(readFileSync(this.metaFileGlobal(), "utf8")) } catch { return undefined }
-  }
-  listCapturedSessions(): string[] {
-    try {
-      const d = join(this.root, "sessions")
-      return readdirSync(d).filter((n) => existsSync(join(d, n, "requests.ndjson")))
-    } catch { return [] }
-  }
+  return { body, truncated, fullBytes, moreAvailable: truncated && maxBytes < FULL_BYTES }
 }
 
-export const WIRE_CAP = MAX_WIRE_BYTES
+export function readPolicy(sid: string): any | null {
+  try {
+    return JSON.parse(readFileSync(join(sessionDir(sid), "policy.json"), "utf8"))
+  } catch {
+    return null
+  }
+}
+export function writePolicy(sid: string, p: unknown) {
+  writeFileSync(join(ensureSession(sid), "policy.json"), JSON.stringify(p))
+}
+
+// Per-session notes: multiple named Markdown files outside the repo
+// (opencode-notes style, extended to a notes/ directory). A legacy single
+// note.md is migrated to notes/default.md on first access.
+export const DEFAULT_NOTE = "default"
+export function safeNoteName(name: string): string {
+  const cleaned = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 64)
+  return cleaned.length > 0 ? cleaned : DEFAULT_NOTE
+}
+export function notesDir(sid: string): string {
+  return join(sessionDir(sid), "notes")
+}
+export function notePath(sid: string, name: string = DEFAULT_NOTE): string {
+  return join(notesDir(sid), `${safeNoteName(name)}.md`)
+}
+function migrateLegacyNote(sid: string) {
+  const legacy = join(sessionDir(sid), "note.md")
+  const dir = notesDir(sid)
+  const target = join(dir, `${DEFAULT_NOTE}.md`)
+  // Migrate whenever the legacy file exists and no default note has claimed its
+  // place yet — even if notes/ already holds other named notes.
+  if (existsSync(legacy) && !existsSync(target)) {
+    mkdirSync(dir, { recursive: true })
+    try {
+      renameSync(legacy, target)
+    } catch {
+      /* leave legacy in place if rename fails */
+    }
+  }
+}
+export function listNotes(sid: string): Array<{ name: string; path: string }> {
+  migrateLegacyNote(sid)
+  try {
+    return readdirSync(notesDir(sid))
+      .filter((f) => f.endsWith(".md"))
+      .map((f) => f.slice(0, -3))
+      .sort()
+      .map((name) => ({ name, path: join(notesDir(sid), `${name}.md`) }))
+  } catch {
+    return []
+  }
+}
+export function readNote(sid: string, name: string = DEFAULT_NOTE): string {
+  migrateLegacyNote(sid)
+  try {
+    return readFileSync(notePath(sid, name), "utf8")
+  } catch {
+    return ""
+  }
+}
+export function writeNote(sid: string, name: string, text: string) {
+  mkdirSync(notesDir(sid), { recursive: true })
+  writeFileSync(notePath(sid, name), text, "utf8")
+}
+export function appendNote(sid: string, name: string, line: string): string {
+  const cur = readNote(sid, name)
+  const next = cur.length === 0 || cur.endsWith("\n") ? cur + line + "\n" : cur + "\n" + line + "\n"
+  writeNote(sid, name, next)
+  return next
+}
+/** Surgical middle-of-note edit (old→new). Only writes when the match is unambiguous. */
+export function editNote(sid: string, name: string, oldText: string, newText: string, replaceAll = false) {
+  const cur = readNote(sid, name)
+  const r = editNoteText(cur, oldText, newText, replaceAll)
+  if (r.ok) writeNote(sid, name, r.next)
+  return r
+}
+export function deleteNote(sid: string, name: string): boolean {
+  try {
+    unlinkSync(notePath(sid, name))
+    return true
+  } catch {
+    return false
+  }
+}
+/** Rename a note file (content preserved). Refuses when the target name already
+ *  exists or the source is missing, so a rename never clobbers another note. */
+export function renameNote(sid: string, from: string, to: string): { ok: boolean; name: string; error?: string } {
+  const src = safeNoteName(from)
+  const dst = safeNoteName(to)
+  if (dst === src) return { ok: true, name: src }
+  if (!existsSync(notePath(sid, src))) return { ok: false, name: src, error: "source note not found" }
+  if (existsSync(notePath(sid, dst))) return { ok: false, name: src, error: `a note named "${dst}" already exists` }
+  const text = readNote(sid, src)
+  writeNote(sid, dst, text)
+  try {
+    unlinkSync(notePath(sid, src))
+  } catch {
+    /* content already copied to dst; leave src if unlink fails */
+  }
+  return { ok: true, name: dst }
+}
+
+export function appendLog(entry: unknown) {
+  mkdirSync(STORE_ROOT, { recursive: true })
+  appendLine(join(STORE_ROOT, "logs.ndjson"), entry)
+}
+export function readLogs(cap: number): any[] {
+  return readLines<any>(join(STORE_ROOT, "logs.ndjson")).slice(-cap)
+}
+export function appendInstance(rec: unknown) {
+  mkdirSync(STORE_ROOT, { recursive: true })
+  appendLine(join(STORE_ROOT, "instances.ndjson"), rec)
+}
+export function readInstances(cap: number): any[] {
+  return readLines<any>(join(STORE_ROOT, "instances.ndjson")).slice(-cap)
+}
+export function capturedSessions(): string[] {
+  try {
+    return readdirSync(join(STORE_ROOT, "sessions"))
+      .filter((d) => existsSync(join(STORE_ROOT, "sessions", d, "requests.ndjson")))
+      .map((d) => d)
+  } catch {
+    return []
+  }
+}
