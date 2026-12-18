@@ -75,4 +75,38 @@ if (b.captured !== true || b.turns.length < 1 || b.requests.length < 1 || b.note
   fail("seeded session", ["expected captured=true with turns/requests/notes populated"])
 if (!b.composition || typeof b.composition !== "object") fail("seeded session", ["expected composition object when comp present"])
 console.log("PASS seeded session: schema satisfied, captured=true, turns/requests/notes/composition populated")
+
+// Case C: composition must reflect the CURRENT policy (post-policy), not the
+// pre-policy comp stored at capture time; tool schema + http assembledID pass through.
+const sid2 = "ses_contract_effective"
+const sh2 = store.writeSystem(sid2, [{ text: "sys" }])
+const mh2 = store.writeMessages(sid2, [
+  { id: "u1", role: "user", content: [{ type: "text", text: "first question ".repeat(20) }] },
+  { id: "a1", role: "assistant", content: [{ type: "text", text: "first answer ".repeat(20) }] },
+  { id: "u2", role: "user", content: [{ type: "text", text: "second" }] },
+  { id: "t1", role: "tool", content: [{ type: "tool-result", name: "read", result: "x".repeat(400) }] },
+])
+store.recordAssembled(sid2, {
+  requestID: "ra", at: Date.now(), kind: "context", model: "test-model", agent: "build",
+  tools: [{ name: "read", description: "read a file", schema: { type: "object" } }, { name: "edit", description: "edit" }],
+  systemHash: sh2, messageHashes: mh2, bytes: 900, options: {},
+})
+store.recordHttp(sid2, {
+  requestID: "wh", assembledID: "ra", at: Date.now(), kind: "primary", url: "https://x/v1/messages",
+  model: "test-model", format: "anthropic", lossless: true, bodyEncoding: "", contentType: "application/json",
+  wireBytes: 900, bodyHash: "h", headers: {}, truncated: false, summary: { systemBlocks: 1, messages: 4, tools: 2, tokens: 200 },
+})
+const before = await handlers.getState({ sessionID: sid2 })
+await handlers.setPolicy({ sessionID: sid2, excludedTurns: ["u1"], disabledTools: ["read"], options: {} })
+const after = await handlers.getState({ sessionID: sid2 })
+const ec: string[] = []
+validate(schema, after, "state", ec)
+if (ec.length) fail("effective policy", ec)
+if (!(after.composition.total < before.composition.total))
+  fail("effective policy", [`expected post-policy total < pre-policy ${before.composition.total}, got ${after.composition.total}`])
+if (!after.tools.some((t: any) => t.schema && typeof t.schema === "object"))
+  fail("effective policy", ["expected tool schema passthrough"])
+const httpMeta = after.requests.find((r: any) => r.type === "http")
+if (!httpMeta || httpMeta.assembledID !== "ra") fail("effective policy", ["expected http meta assembledID=ra"])
+console.log(`PASS effective policy: composition ${before.composition.total} -> ${after.composition.total}, schema + assembledID passthrough`)
 console.log("RPC contract OK")
