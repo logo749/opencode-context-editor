@@ -211,6 +211,34 @@ describe("store: multiple named note files", () => {
   })
 })
 
+describe("store: rename note", () => {
+  test("rename preserves content, removes old name, refuses conflict/missing", async () => {
+    const { mkdtempSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    process.env.CE_STORE_DIR = mkdtempSync(join(tmpdir(), "ce-rename-"))
+    const store = await import("../src/store")
+    const sid = "ses_rename"
+    store.writeNote(sid, "default", "body A")
+    store.writeNote(sid, "todo", "body B")
+    const ok = store.renameNote(sid, "default", "ideas")
+    expect(ok.ok).toBe(true)
+    expect(ok.name).toBe("ideas")
+    expect(store.readNote(sid, "ideas")).toBe("body A")
+    expect(store.readNote(sid, "default")).toBe("")
+    expect(store.listNotes(sid).map((n) => n.name)).toEqual(["ideas", "todo"])
+    // conflict: target exists -> refuse, source untouched
+    const conflict = store.renameNote(sid, "ideas", "todo")
+    expect(conflict.ok).toBe(false)
+    expect(store.readNote(sid, "ideas")).toBe("body A")
+    expect(store.readNote(sid, "todo")).toBe("body B")
+    // missing source -> refuse
+    expect(store.renameNote(sid, "ghost", "x").ok).toBe(false)
+    // same name -> no-op ok
+    expect(store.renameNote(sid, "ideas", "ideas").ok).toBe(true)
+  })
+})
+
 describe("note surgical edit (edit action)", () => {
   const body = "line one\nline two\nline three\n"
   test("unique middle match replaces only that snippet", () => {
