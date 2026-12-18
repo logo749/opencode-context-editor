@@ -117,7 +117,7 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   // Unified "latest complete request": one assembled record + its linked wire
   // snapshot, rendered readably. Navigation via trend bars / prev / next.
   const [selectedReq, setSelectedReq] = createSignal("")
-  const [reqData, setReqData] = createSignal<{ record: any; wire: any } | undefined>()
+  const [reqData, setReqData] = createSignal<{ record: any; wire: any; compare?: any } | undefined>()
   let reqLoading = false
   // Notes: several named files per session; edited inline, auto-saved (no save button).
   const [selectedNote, setSelectedNote] = createSignal("")
@@ -230,7 +230,9 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
       const link = reqs.find((r) => r.type === "http" && r.assembledID === id)
       let wire: any
       if (link) wire = ((await api().getWire({ sessionID: props.session.id, wireID: link.requestID })) as any).snapshot
-      setReqData({ record, wire })
+      let compare: any
+      try { compare = ((await api().compareWire({ sessionID: props.session.id, requestID: id })) as any).compare } catch { compare = undefined }
+      setReqData({ record, wire, compare })
       setError("")
     } catch (e) { setError(fmtErr(e)) }
     finally { reqLoading = false }
@@ -609,6 +611,39 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
                       <span>{(d().record.messages ?? []).length}m · {(d().record.tools ?? []).length} tools · {fmtBytes(d().record.bytes ?? 0)}</span>
                       <Show when={d().wire}><span>wire {fmtBytes(d().wire.wireBytes ?? 0)} · {d().wire.format}</span></Show>
                     </div>
+                    <Show when={d().compare}>
+                      {(c) => (
+                        <details>
+                          <summary style={{ cursor: "pointer", display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                            <span style={sectionTitle}>{ctx.t("req.compare")}</span>
+                            <Show when={c().hasWire} fallback={<span style={muted}>{ctx.t("req.compareNoWire")}</span>}>
+                              <Show when={!c().truncated && c().supported} fallback={<span style={muted}>{c().truncated ? ctx.t("req.compareTrunc") : ctx.t("req.compareUnsupported")}</span>}>
+                                <Show when={c().match} fallback={<span style={badge(c().counts.content > 0 ? "#e5534b" : "#e5a534")}>{c().counts.content} {ctx.t("req.compareContent")} · {c().counts.wrapper} {ctx.t("req.compareWrapper")}</span>}>
+                                  <span style={badge("#4caf7d")}>✓ {ctx.t("req.compareMatch")}</span>
+                                </Show>
+                              </Show>
+                            </Show>
+                          </summary>
+                          <div style={{ ...muted, "font-size": "11px", "margin-top": "4px" }}>{ctx.t("req.compareHint")}</div>
+                          <For each={(c().diffs ?? []).slice(0, 60)}>
+                            {(df: any) => (
+                              <div style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px", opacity: df.wrapper ? 0.6 : 1 }}>
+                                <div style={{ display: "flex", gap: "6px", "align-items": "center", "font-size": "11px" }}>
+                                  <span style={badge(df.wrapper ? "#888" : "#e5534b")}>{df.kind === "only-predicted" ? ctx.t("req.onlyPredicted") : df.kind === "only-actual" ? ctx.t("req.onlyActual") : ctx.t("req.changed")}</span>
+                                  <span style={{ "font-family": "monospace", "word-break": "break-all" }}>{df.path}</span>
+                                </div>
+                                <Show when={df.predicted !== undefined}>
+                                  <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "10px", "max-height": "80px", overflow: "auto" }}>{ctx.t("req.predicted")}: {JSON.stringify(df.predicted)?.slice(0, 200)}</pre>
+                                </Show>
+                                <Show when={df.actual !== undefined}>
+                                  <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "10px", "max-height": "80px", overflow: "auto" }}>{ctx.t("req.actual")}: {JSON.stringify(df.actual)?.slice(0, 200)}</pre>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </details>
+                      )}
+                    </Show>
                     <details>
                       <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.system")} · {(d().record.system ?? []).length}</summary>
                       <For each={d().record.system ?? []}>
@@ -773,6 +808,13 @@ export default Plugin.define({
       "req.latest": "Latest complete request", "req.prev": "prev", "req.next": "next", "req.jumpLatest": "latest",
       "req.loading": "Loading request…", "req.wire": "Wire details", "req.raw": "Raw JSON",
       "req.toolCall": "call", "req.toolResult": "result", "req.schema": "Input schema", "req.noSchema": "not recorded",
+      "req.compare": "Byte-compare vs actual", "req.compareMatch": "byte-identical to actual",
+      "req.compareContent": "content diffs", "req.compareWrapper": "SDK-added",
+      "req.compareNoWire": "no linked outbound capture", "req.compareTrunc": "outbound truncated, cannot byte-compare",
+      "req.compareUnsupported": "format not predictable",
+      "req.compareHint": "Predicted = effective context re-serialized to the provider format. SDK-added wrapper fields (stream / cache markers / ids / params) are expected; content diffs are the ones to watch.",
+      "req.onlyPredicted": "predicted only", "req.onlyActual": "actual only", "req.changed": "changed",
+      "req.predicted": "predicted", "req.actual": "actual",
       "log.copy": "Copy log", "log.copied": "Copied", "log.empty": "No log entries yet.",
       "log.session": "Session", "log.captured": "Captured sessions", "log.server": "Server",
       "log.hint": "No context hook has fired yet. Send a message in this session; captures are written to the per-user store and read back by whichever process answers this panel.",
@@ -799,6 +841,13 @@ export default Plugin.define({
       "req.latest": "最新完整请求", "req.prev": "上一条", "req.next": "下一条", "req.jumpLatest": "回到最新",
       "req.loading": "加载请求中…", "req.wire": "出站细节", "req.raw": "查看原始 JSON",
       "req.toolCall": "调用", "req.toolResult": "结果", "req.schema": "参数 schema", "req.noSchema": "未记录",
+      "req.compare": "与实际出站逐字节对照", "req.compareMatch": "与实际出站逐字节一致",
+      "req.compareContent": "处内容出入", "req.compareWrapper": "处 SDK 附加",
+      "req.compareNoWire": "无关联出站捕获，无法对照", "req.compareTrunc": "出站被截断，无法逐字节对照",
+      "req.compareUnsupported": "该出站格式无法预测对照",
+      "req.compareHint": "预测＝把编辑后的上下文按厂商格式重拼。SDK 附加字段（stream／缓存标记／id／参数）属预期；内容级出入才需关注。",
+      "req.onlyPredicted": "仅预测有", "req.onlyActual": "仅实际有", "req.changed": "值不同",
+      "req.predicted": "预测", "req.actual": "实际",
       "log.copy": "复制日志", "log.copied": "已复制", "log.empty": "暂无日志。",
       "log.session": "会话", "log.captured": "已捕获会话", "log.server": "server",
       "log.hint": "还没有 context 钩子触发。在本会话发一条消息；捕获会写入每用户存储目录，再由应答本面板的进程读回。",
