@@ -10,7 +10,7 @@ OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，�
 - **内联编辑（下次发送）**：轮次勾选剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具芯片逐个开关；System 块、生成参数 JSON 折叠查看与编辑。
 - **请求历史**：参考 prompt-logger 的磁盘 primary 架构，按时间倒序列出每次装配（context）与出站（http）请求，含 kind/model/消息数/字节数/截断标记；一个搜索框过滤；点开任一行内联展开完整 system/messages/tools/options（装配）或脱敏头+wire body（出站），一键复制 JSON，超大 body 先给 2MB 预览、可加载至 16MB。
 - **上下文构成可视化（magpie 风格）**：参考 magpie-context 的呈现——顶部「上下文构成」卡给出分层 Token 堆叠条与图例（System 紫 / Tools 蓝 / History 绿 / Tool Results 橙）、对标模型物理上限的水位条（绿/黄/红）、逐请求增长趋势柱（✂ 标记 compaction 突降、⚡ 标记单轮激增 >15k），点趋势柱即下钻到该请求详情；详情内消息逐条显示 token/字符/占本轮比例，支持 System/User/Assistant/Tool 角色筛选与单条复制；另附「Token 消耗源 Top」排行。数据全部来自本插件已捕获的装配/出站记录与 token 估算，不依赖外部日志解析。
-- **会话笔记（Note，多文件，独立页签）**：参考 opencode-notes 并扩展为**每会话多份命名笔记**（`notes/<name>.md`，名字自取，缺省 `default`；旧版单文件 `note.md` 自动迁移）。开启自动注入后，每份非空笔记按名字排序作为尾部 system 块（`<session-note name="…">…</session-note>`）附加到每次模型请求（尾部追加，不破坏前缀缓存）；笔记页以芯片切换笔记、＋新建命名、输入防抖自动保存（无保存按钮）、文字链删除；AI 也可通过 `session_note` 工具 list/read/write/append/edit/clear/delete 按名字编辑同一组笔记，其中 edit 为外科式 old_text→new_text 替换（匹配须唯一，或 replace_all 全替换），改中间行无需整篇回写。
+- **会话笔记（Note，多文件，独立页签）**：参考 opencode-notes 并扩展为**每会话多份命名笔记**（`notes/<name>.md`，名字自取，缺省 `default`；旧版单文件 `note.md` 自动迁移）。开启自动注入后，每份非空笔记按名字排序作为尾部 system 块（`<session-note name="…">…</session-note>`）附加到每次模型请求（尾部追加，不破坏前缀缓存）；笔记页以芯片切换笔记、＋新建命名、**重命名**（目标已存在则拒绝、不覆盖）、输入防抖自动保存（无保存按钮）、文字链删除；笔记框**撑满页签剩余高度**，并以「编辑 / 预览」一个链接切换——预览为内置轻量 **Markdown 渲染**（标题/列表/代码块/引用/链接，先转义防 XSS），编辑为等宽 textarea；AI 也可通过 `session_note` 工具 list/read/write/append/edit/clear/delete 按名字编辑同一组笔记，其中 edit 为外科式 old_text→new_text 替换（匹配须唯一，或 replace_all 全替换），改中间行无需整篇回写。
 - **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
 - **自愈**：compaction 后自动清空失效策略；写入时剔除已不存在的轮次键与工具名。
 
@@ -73,7 +73,7 @@ opencode plugin add opencode-context-editor
 
 1. 发起一次模型调用后面板即有数据（捕获自钩子并落盘，插件加载前的历史请求不可见）。
 2. 「下次发送」分区直接勾选编辑轮次/工具；出现「应用修改 / 放弃」条时点**应用修改**才生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
-3. 切到「会话笔记」页签：点芯片切换笔记、＋新建输入名字回车创建、输入即自动保存（防抖）、文字链删除当前笔记；勾选"自动注入"后每次请求都会带上所有非空笔记；AI 亦可用 `session_note` 工具按名字编辑同一组笔记。
+3. 切到「会话笔记」页签：点芯片切换笔记、＋新建输入名字回车创建、**重命名**输入新名字回车（重名拒绝）、输入即自动保存（防抖）、文字链删除当前笔记；「编辑 / 预览」切换 Markdown 渲染与原文编辑，笔记框撑满剩余高度；勾选"自动注入"后每次请求都会带上所有非空笔记；AI 亦可用 `session_note` 工具按名字编辑同一组笔记。
 4. 「请求历史」点开任一行内联看完整上下文或 wire body，复制 JSON；超大 body 点"加载完整"。
 5. 「诊断」折叠展开看钩子计数/实例/存储路径与日志；有生效策略时出现"清空全部编辑"文字链一键重置。
 
@@ -89,7 +89,7 @@ opencode plugin add opencode-context-editor
 
 ```bash
 bun install
-bun test          # 44 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / 多笔记注入与迁移 / 笔记外科 edit / magpie 构成与上限
+bun test          # 53 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / 多笔记注入与迁移 / 笔记外科 edit 与重命名 / markdown 渲染 / magpie 构成与上限
 bun run typecheck
 bun run build     # vite + @opencode/plugin/gui/vite 官方预设 → dist/gui-experimental.cjs
 bun run watch     # 改动即热重载所有窗口的 GUI
