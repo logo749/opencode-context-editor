@@ -13,7 +13,10 @@ const sessionInput = {
 export const ContextEditor = Rpc.define({
   id: "context-editor",
   methods: {
-    /** Everything the panel needs: policy, semantic turns/tools/system/options, wire capture list. */
+    /** Everything the panel needs: policy, semantic turns/tools/system/options, wire capture list.
+     *  The required/property sets below MUST mirror what the server getState handler actually
+     *  returns (index.ts); diagnostics live in getLogs, not here. Verified by
+     *  scripts/verify-rpc-contract.ts. */
     getState: {
       input: sessionInput,
       output: {
@@ -30,21 +33,21 @@ export const ContextEditor = Rpc.define({
             },
             required: ["excludedTurns", "disabledTools", "options", "updatedAt"],
           },
-          system: { type: "array", items: { type: "object", properties: { text: str }, required: ["text"] } },
+          system: { type: "array", items: { type: "object", properties: { text: str, tokens: { type: "number" } }, required: ["text", "tokens"] } },
           turns: {
             type: "array",
             items: {
               type: "object",
-              properties: { key: str, role: str, index: { type: "number" }, tokens: { type: "number" }, preview: str },
-              required: ["key", "role", "index", "tokens", "preview"],
+              properties: { key: str, preview: str, tokens: { type: "number" }, parts: { type: "number" }, dropped: { type: "boolean" }, current: { type: "boolean" } },
+              required: ["key", "preview", "tokens", "parts", "dropped", "current"],
             },
           },
           tools: {
             type: "array",
             items: {
               type: "object",
-              properties: { name: str, description: str, enabled: { type: "boolean" } },
-              required: ["name", "description", "enabled"],
+              properties: { name: str, description: str },
+              required: ["name", "description"],
             },
           },
           options: obj,
@@ -53,25 +56,21 @@ export const ContextEditor = Rpc.define({
             items: {
               type: "object",
               properties: {
-                requestID: str, at: { type: "number" }, kind: str, model: str,
-                bytes: { type: "number" }, tokens: { type: "number" }, hasBody: { type: "boolean" },
+                requestID: str, at: { type: "number" }, type: str, kind: str, model: str, agent: str,
+                messages: { type: "number" }, tools: { type: "number" }, bytes: { type: "number" },
+                body: { type: "boolean" }, truncated: { type: "boolean" }, format: str,
               },
-              required: ["requestID", "at", "kind", "model", "bytes", "tokens", "hasBody"],
+              required: ["requestID", "at", "type", "kind", "model", "agent", "messages", "tools", "bytes", "body", "truncated"],
             },
           },
           wire: { type: "array", items: obj },
-          hookCounts: obj,
-          instances: { type: "array", items: obj },
-          logs: { type: "array", items: obj },
-          capturedSessions: { type: "array", items: str },
-          noteEnabled: { type: "boolean" },
-          notes: { type: "array", items: { type: "object", properties: { name: str, text: str }, required: ["name", "text"] } },
+          notes: { type: "array", items: { type: "object", properties: { name: str, text: str, enabled: { type: "boolean" }, bytes: { type: "number" }, path: str }, required: ["name", "text"] } },
           trend: { type: "array", items: obj },
           composition: obj,
           topConsumers: { type: "array", items: obj },
           headroom: obj,
         },
-        required: ["captured", "policy", "system", "turns", "tools", "requests", "wire", "hookCounts", "instances", "logs", "capturedSessions", "noteEnabled", "notes", "trend", "composition", "topConsumers", "headroom"],
+        required: ["captured", "policy", "system", "turns", "tools", "options", "wire", "requests", "notes", "trend", "topConsumers", "headroom"],
       },
     },
     /** Read/replace one named per-session note; enabled toggles the master auto-inject switch. */

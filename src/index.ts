@@ -290,7 +290,8 @@ export default Plugin.define({
             return { name: n.name, text, enabled: policy.noteEnabled, bytes: text.length, path: n.path }
           }) as unknown as Record<string, unknown>[],
           trend: trend as unknown as Record<string, unknown>[],
-          composition: (latestComp ?? null) as unknown as Record<string, unknown>,
+          // Omit when absent: the RPC schema types this as object, so a null would fail validation.
+          ...(latestComp ? { composition: latestComp as unknown as Record<string, unknown> } : {}),
           topConsumers: topConsumers as unknown as Record<string, unknown>[],
           headroom: { model, limit: limit ?? null, used: latestComp?.total ?? 0 } as unknown as Record<string, unknown>,
         }
