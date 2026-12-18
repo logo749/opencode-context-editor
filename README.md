@@ -1,64 +1,108 @@
 # opencode-context-editor
 
-> 查看并编辑 OpenCode 每次发给模型的完整上下文：system / 对话轮次 / 工具 / 生成参数 / HTTP wire body，以及每会话持久化 Note。
+OpenCode v2 插件：把**实际发送给 LLM 的上下文**完整可视化，并可编辑——删除某轮对话让后续请求不再携带它、禁用工具、覆盖生成参数；同时在 HTTP 出口捕获最终线上请求体，做到"所见即所发"。
 
-**Status:** experimental · **Target:** OpenCode `2.4.3`（桌面实测 `v2.4.3-1`）· **Plugin SDK:** `@opencode/plugin@2.4.3` · **平台：仅考虑 Windows**。
+> 目标版本：**OpenCode 2.4.3**（`@opencode/plugin@2.4.3`）。插件 API 处于 beta，其他版本不保证兼容。
 
-## Features
+## 功能
 
-- **单页 GUI，少按钮**：默认只有一张状态卡（状态点 + “下次发送”摘要 + 请求历史），“诊断”折叠到底部；没有多余页签和按钮。
-- **编辑下次发送的上下文**：在“下次发送”里勾掉整轮对话（删除线）、禁用工具（置灰）、改生成参数；出现“应用修改 / 放弃”两个按钮，应用后对**下一次及之后每次**模型调用生效（声明式策略，跨进程、跨重启）。
-- **请求历史内联展开**：点任意一次请求，行内展开当时的 system / messages / tools / options（assembled）或 HTTP wire body（wire），不跳页、不弹窗。
-- **捕获以磁盘为唯一事实源**：钩子进程追加 ndjson + 内容寻址 body blob，任何应答 RPC 的进程读同一 per-user 目录，捕获状态不再依赖“哪个进程/实例活着”。
-- **2s 轮询不打断操作**：复用数组引用、折叠/展开受控，刷新不会把已展开的折叠收回、不丢输入焦点。
-- **Note 独立页签**：顶部“上下文编辑器 / 笔记”两个平行页签（magpie 风格）；笔记页支持多个命名 Markdown 文件（default / todo / …），可新建/切换/删除，编辑自动保存；开启后每次请求自动把非空笔记作为**末尾** system 块注入（`<session-note name="…">…</session-note>`，保持前缀缓存）；另提供 `session_note` 工具（list / read / write / append / edit / clear / delete，其中 edit 按 old_text→new_text 外科式替换中间行，无需整篇重写）让 AI 编辑同一批笔记。
-- **日志可复制**：诊断里“复制日志”一键复制纯 JSON（含 hookCounts / storeRoot / 实例列表），便于排障与反馈。
+- **两个平行页签**：侧栏并列「上下文编辑器」与「会话笔记」。编辑器页顶部一个状态点 +「已捕获 N 次请求」，正文三个分区——「下次发送」（即将发出的上下文，内联编辑）、「请求历史」（逐行内联展开）、「诊断」（默认折叠）；静止时零按钮，只有勾选框与折叠箭头，仅当存在未提交编辑时才出现「应用修改 / 放弃」。笔记页为独立卡片，不再挤在编辑器折叠里。两页共用同一份捕获状态与 2s 轮询，切换不重复请求、不丢编辑态。
+- **内联编辑（下次发送）**：轮次勾选剔除/恢复整轮（user + 其后的 assistant/tool 消息一起处理，绝不拆散工具调用配对）；工具芯片逐个开关；System 块、生成参数 JSON 折叠查看与编辑。
+- **请求历史**：参考 prompt-logger 的磁盘 primary 架构，按时间倒序列出每次装配（context）与出站（http）请求，含 kind/model/消息数/字节数/截断标记；一个搜索框过滤；点开任一行内联展开完整 system/messages/tools/options（装配）或脱敏头+wire body（出站），一键复制 JSON，超大 body 先给 2MB 预览、可加载至 16MB。
+- **上下文构成可视化（magpie 风格）**：参考 magpie-context 的呈现——顶部「上下文构成」卡给出分层 Token 堆叠条与图例（System 紫 / Tools 蓝 / History 绿 / Tool Results 橙）、对标模型物理上限的水位条（绿/黄/红）、逐请求增长趋势柱（✂ 标记 compaction 突降、⚡ 标记单轮激增 >15k），点趋势柱即下钻到该请求详情；详情内消息逐条显示 token/字符/占本轮比例，支持 System/User/Assistant/Tool 角色筛选与单条复制；另附「Token 消耗源 Top」排行。数据全部来自本插件已捕获的装配/出站记录与 token 估算，不依赖外部日志解析。
+- **会话笔记（Note，多文件，独立页签）**：参考 opencode-notes 并扩展为**每会话多份命名笔记**（`notes/<name>.md`，名字自取，缺省 `default`；旧版单文件 `note.md` 自动迁移）。开启自动注入后，每份非空笔记按名字排序作为尾部 system 块（`<session-note name="…">…</session-note>`）附加到每次模型请求（尾部追加，不破坏前缀缓存）；笔记页以芯片切换笔记、＋新建命名、输入防抖自动保存（无保存按钮）、文字链删除；AI 也可通过 `session_note` 工具 list/read/write/append/edit/clear/delete 按名字编辑同一组笔记，其中 edit 为外科式 old_text→new_text 替换（匹配须唯一，或 replace_all 全替换），改中间行无需整篇回写。
+- **安全边界**：编辑只作用于发送视图，**永不改写会话历史**；当前轮永不可删；过滤后无 user 消息时自动放行原始上下文；钩子内部异常一律吞掉放行，绝不因插件故障打断模型调用。
+- **自愈**：compaction 后自动清空失效策略；写入时剔除已不存在的轮次键与工具名。
 
-## Install（Windows，本地目录）
+## 工作原理
 
-OpenCode 的 `plugin add github:` 安装路径受上游 Bun 缺陷影响在本版本必失败，**请用本地目录安装**：
+```
+会话编排器装配上下文
+   │
+   ▼
+context 钩子 ──── 记录语义快照 → 应用策略（剔轮/禁工具/参数覆盖）
+   │                策略持久于磁盘 policy.json + ctx.storage，每次 dispatch 从原始上下文重放（幂等）
+   ▼
+AI SDK 序列化为厂商 wire 格式
+   │
+   ▼
+http.request 钩子 ── 捕获最终 Request → 三格式解码为 IR → round-trip 无损校验 → 磁盘 ndjson + body blob
+   │
+   ▼
+供应商 API
+```
 
-1. 把本仓库放到本地，例如 `C:\opencode-plugins\opencode-context-editor`。
-2. 在该目录执行 `bun install && bun run build`（产出 `dist/gui-experimental.cjs`）。
-3. 在**跑会话的那个 server** 的项目 `opencode.json`（或全局 `~/.config/opencode/opencode.json`）里加：
-   ```json
-   { "plugin": ["C:/opencode-plugins/opencode-context-editor"] }
-   ```
-   注意：插件要加在**实际跑模型调用的 server** 的配置里；桌面 sidecar 与项目 server 是不同进程，加错地方会出现“面板有、捕获 0”。
-4. 重启该 server / 重新加载窗口，发一条消息触发模型调用，面板即有捕获。
+两条不变量：
 
-## 存储与排障
+1. **声明式重放**：持久保存的是编辑规则而非修改结果，`最终请求 = f(原始上下文, 策略)`，f 为纯函数，tool loop 高频触发也不会累积漂移。
+2. **无损准入**：`encode(decode(body)) == body`（规范化 JSON 逐字节相等）才认定该请求可编辑；写回以原始 body 为基底只覆盖被触碰路径，未建模字段原样透传。v0.1 的 wire 层为只读观测，写回通道留给后续版本。
 
-- 存储根：`%LOCALAPPDATA%\opencode\context-editor\`（可用环境变量 `CE_STORE_DIR` 覆盖）。
-  - `sessions/<sid>/requests.ndjson`、`messages.ndjson`、`systems.ndjson`、`bodies/<sha>.bin`、`policy.json`、`note.md`
-  - 根目录 `logs.ndjson`、`instances.ndjson`
-- “捕获 0 / captured=false”排查：看诊断的 `storeRoot` 与 `instances`；确认跑会话的 server 与应答面板的 server 读**同一个** storeRoot；确认该 server 的 `opencode.json` plugins 含本插件且加载后跑过模型调用。
-- 走 WebSocket 流式的 provider 不经过 `http.request` 钩子（wire 为空），但 `context` 仍会捕获。
+**跨进程（桌面端关键）**：OpenCode Desktop 的 GUI 运行在独立进程，其 RPC 固定打到桌面自带 sidecar；而跑会话 agent 循环、触发 context/http 钩子的可能是另一个 server 进程。内存共享跨不过进程边界，因此捕获/策略/日志一律以磁盘为唯一事实源：钩子进程 append ndjson+blob，GUI 进程经 RPC 读盘（2s 轮询 + 事件订阅），编辑写回 policy.json 供钩子进程下次 dispatch 读取。
 
-## Develop & verify
+## 安装
+
+> ⚠️ 已知 OpenCode 缺陷：`opencode plugin add github:...` 在部分构建（Bun 编译的二进制，含 Windows 桌面端）上对**任何**插件都会失败，报 `NpmInstallFailedError: git dep preparation failed`，伴随 `Unrecognized flag: --force/--cache/--prefer-offline ... in command opencode`。原因是 OpenCode 内置 npm 在准备 git 依赖时把 `process.execPath`（opencode 自身）当 npm 子进程调用，opencode 拒绝这些 npm 参数并非零退出。**这不是本插件的问题。** 请用下面的本地目录方式安装。
+
+方式一（推荐，可靠）：本地目录。仓库已含构建好的 GUI bundle，克隆后无需 build：
+
+```bash
+git clone https://github.com/logo749/opencode-context-editor.git
+```
+
+在全局配置 `~/.config/opencode/opencode.json(c)`（Windows 为 `%USERPROFILE%\.config\opencode\opencode.json(c)`；桌面端只读 `opencode.json(c)`，不读 `cli.json`）的 `plugins` 数组加入克隆目录的**绝对路径**：
+
+```jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-context-editor"]
+}
+```
+
+Windows 示例：`"plugins": ["C:\\Users\\<you>\\.config\\opencode\\plugins\\opencode-context-editor"]`。
+
+方式二：从 npm 安装（若已发布到 npm，registry 路径不走 git 准备，可避开上述缺陷）：
+
+```bash
+opencode plugin add opencode-context-editor
+```
+
+方式三（不推荐）：`opencode plugin add github:logo749/opencode-context-editor` —— 受上述 OpenCode 缺陷影响，多数构建会失败。
+
+重启 OpenCode Desktop，会话侧边栏出现 **上下文编辑器** 与 **会话笔记** 两个平行标签页。TUI 无 GUI 面板（server 侧策略与捕获仍然生效）。
+
+## 使用
+
+1. 发起一次模型调用后面板即有数据（捕获自钩子并落盘，插件加载前的历史请求不可见）。
+2. 「下次发送」分区直接勾选编辑轮次/工具；出现「应用修改 / 放弃」条时点**应用修改**才生效——刻意不做逐条即时生效，避免每勾一次就废掉一次前缀缓存。
+3. 切到「会话笔记」页签：点芯片切换笔记、＋新建输入名字回车创建、输入即自动保存（防抖）、文字链删除当前笔记；勾选"自动注入"后每次请求都会带上所有非空笔记；AI 亦可用 `session_note` 工具按名字编辑同一组笔记。
+4. 「请求历史」点开任一行内联看完整上下文或 wire body，复制 JSON；超大 body 点"加载完整"。
+5. 「诊断」折叠展开看钩子计数/实例/存储路径与日志；有生效策略时出现"清空全部编辑"文字链一键重置。
+
+## 已知限制
+
+- OpenCode 2.4.3 的 `http.request` 钩子没有 `event.response`，**dry-run 不可用**（2.4.4 起开放，见 roadmap）。
+- wire 层编辑（headers、cache_control 断点、provider 私有字段）尚未开放，v0.1 只读。
+- 轮次键优先用消息 id，无 id 时退化为内容哈希；compaction 会重置策略。
+- token 数为字符估算，仅供相对比较，不是计费口径。
+- 快照**磁盘 primary**：Windows 下存于 `%LOCALAPPDATA%\opencode\context-editor\`（per-user 目录，天然隔离），ndjson 记录 + 内容寻址 body blob + hash 去重；钩子进程只 append、GUI 进程只读，跨进程可见。重启不丢（保留策略可后续加 retention）。
+
+## 开发
 
 ```bash
 bun install
-bunx tsc --noEmit
-bun test                 # 纯函数单测（policy / ir）
-bun run build           # 产出 dist/gui-experimental.cjs
+bun test          # 44 个单测：三格式 round-trip / 外科补丁 / 策略重放与自愈 / 多笔记注入与迁移 / 笔记外科 edit / magpie 构成与上限
+bun run typecheck
+bun run build     # vite + @opencode/plugin/gui/vite 官方预设 → dist/gui-experimental.cjs
+bun run watch     # 改动即热重载所有窗口的 GUI
 ```
 
-本地浏览器预览（gitignored，不推送）：`preview/` 下 `build.mjs` + `index.html` + `entry.tsx`，用 mock RPC 驱动真实 `src/gui.tsx`，`python3 -m http.server 8799` 后访问。
+需求规格（EARS 格式，含实现状态）见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
 
-## Layout
+## Roadmap
 
-```
-src/index.ts      插件入口：三个会话钩子 + RPC handlers + session_note 工具
-src/policy.ts     纯函数：turnKey/applyPolicy/healPolicy/withNote（可单测）
-src/ir.ts         wire body 解析/格式识别/无损往返校验
-src/store.ts      磁盘 primary 存储（ndjson + 内容寻址 blob + note）
-src/rpc.ts        RPC 契约（ContextEditor group）
-src/gui.tsx       单页 Solid GUI（状态卡 + 内联展开 + 诊断）
-src/build.ts      构建 dist/gui-experimental.cjs
-test/             bun:test 单测
-docs/             官方插件文档要点与行为合同
-```
+- wire 层补丁编辑 + lint 自动修复（孤儿工具块 / 角色交替 / cache 断点重排）
+- dry-run（≥2.4.4，`event.response` 直接应答）
+- 钩子链 provenance diff（标注每段 body 差异的来源插件）
+- 缓存失效成本预估（基于 usage.cache_read 反推）
 
 ## License
 
