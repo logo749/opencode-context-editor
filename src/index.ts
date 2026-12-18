@@ -419,13 +419,16 @@ export default Plugin.define({
       editor.add({
         name: "session_note",
         description:
-          "Read or edit the persistent named notes of the CURRENT session. A session can hold several note files (name defaults to \"default\"). While auto-inject is enabled, every non-empty note is appended as a trailing system block (<session-note name=\"…\">…</session-note>) of each model request. action=list lists names, read views one, write replaces/creates it, append adds a line, clear empties it, delete removes the file. Persists across restarts; the user sees and edits the same notes in the Context Editor panel.",
+          "Read or edit the persistent named notes of the CURRENT session. A session can hold several note files (name defaults to \"default\"). While auto-inject is enabled, every non-empty note is appended as a trailing system block (<session-note name=\"…\">…</session-note>) of each model request. action=list lists names, read views one, write replaces/creates it, append adds a line, edit surgically replaces old_text with new_text (exact match; must be unique unless replace_all=true, so middle lines can be changed without rewriting the whole note), clear empties it, delete removes the file. Persists across restarts; the user sees and edits the same notes in the Context Editor panel.",
         input: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["list", "read", "write", "append", "clear", "delete"], description: "list | read | write | append | clear | delete" },
+            action: { type: "string", enum: ["list", "read", "write", "append", "edit", "clear", "delete"], description: "list | read | write | append | edit | clear | delete" },
             name: { type: "string", description: "Note file name (without .md). Defaults to \"default\". Required for delete." },
-            text: { type: "string", description: "Note body for write, or the line for append. Ignored for list/read/clear/delete." },
+            text: { type: "string", description: "Note body for write, or the line for append. Ignored for list/read/edit/clear/delete." },
+            old_text: { type: "string", description: "For edit: the exact existing snippet to replace (include surrounding context to make it unique)." },
+            new_text: { type: "string", description: "For edit: the replacement snippet (empty string deletes the matched snippet)." },
+            replace_all: { type: "boolean", description: "For edit: replace every occurrence of old_text instead of requiring a unique match." },
           },
           required: ["action"],
           additionalProperties: false,
@@ -443,6 +446,16 @@ export default Plugin.define({
           let next = store.readNote(sessionID, name)
           if (action === "write") { store.writeNote(sessionID, name, text); next = text }
           else if (action === "append") { next = store.appendNote(sessionID, name, text) }
+          else if (action === "edit") {
+            const oldText = typeof input?.old_text === "string" ? input.old_text : ""
+            const newText = typeof input?.new_text === "string" ? input.new_text : ""
+            const r = store.editNote(sessionID, name, oldText, newText, input?.replace_all === true)
+            if (!r.ok) {
+              log("warn", "tool.session_note", sessionID, `action=edit name=${name} error=${r.error}`)
+              return { content: `note "${name}" edit failed: ${r.error}` }
+            }
+            next = r.next
+          }
           else if (action === "clear") { store.writeNote(sessionID, name, ""); next = "" }
           else if (action === "delete") { store.deleteNote(sessionID, name); next = "" }
           log("info", "tool.session_note", sessionID, `action=${action} name=${name} bytes=${next.length}`)

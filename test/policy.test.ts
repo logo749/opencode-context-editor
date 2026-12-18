@@ -7,6 +7,7 @@ import {
   turnKey,
   withNote,
   withNotes,
+  editNoteText,
   composeTokens,
   contextLimit,
   BLOAT_DELTA,
@@ -207,6 +208,61 @@ describe("store: multiple named note files", () => {
     writeFileSync(join(store.sessionDir(sid2), "note.md"), "legacy2")
     expect(store.listNotes(sid2).map((n) => n.name)).toEqual(["default", "other"])
     expect(store.readNote(sid2, "default")).toBe("legacy2")
+  })
+})
+
+describe("note surgical edit (edit action)", () => {
+  const body = "line one\nline two\nline three\n"
+  test("unique middle match replaces only that snippet", () => {
+    const r = editNoteText(body, "line two", "LINE 2")
+    expect(r.ok).toBe(true)
+    expect(r.matches).toBe(1)
+    expect(r.next).toBe("line one\nLINE 2\nline three\n")
+  })
+  test("missing match leaves text untouched and errors", () => {
+    const r = editNoteText(body, "nope", "x")
+    expect(r.ok).toBe(false)
+    expect(r.matches).toBe(0)
+    expect(r.next).toBe(body)
+    expect(r.error).toContain("not found")
+  })
+  test("ambiguous match without replace_all errors and does not clobber", () => {
+    const dup = "a\na\n"
+    const r = editNoteText(dup, "a", "b")
+    expect(r.ok).toBe(false)
+    expect(r.matches).toBe(2)
+    expect(r.next).toBe(dup)
+    expect(r.error).toContain("replace_all")
+  })
+  test("replace_all replaces every occurrence", () => {
+    const r = editNoteText("a\na\n", "a", "b", true)
+    expect(r.ok).toBe(true)
+    expect(r.next).toBe("b\nb\n")
+  })
+  test("empty old_text rejected; empty new_text deletes snippet", () => {
+    expect(editNoteText(body, "", "x").ok).toBe(false)
+    const r = editNoteText(body, "line two\n", "")
+    expect(r.ok).toBe(true)
+    expect(r.next).toBe("line one\nline three\n")
+  })
+  test("replacement is literal ($& not interpreted)", () => {
+    const r = editNoteText("keep OLD tail", "OLD", "$&$'")
+    expect(r.next).toBe("keep $&$' tail")
+  })
+  test("store.editNote persists only on unambiguous match", async () => {
+    const { mkdtempSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    process.env.CE_STORE_DIR = mkdtempSync(join(tmpdir(), "ce-edit-"))
+    const store = await import("../src/store")
+    const sid = "ses_edit"
+    store.writeNote(sid, "default", body)
+    const bad = store.editNote(sid, "default", "nope", "x")
+    expect(bad.ok).toBe(false)
+    expect(store.readNote(sid, "default")).toBe(body)
+    const good = store.editNote(sid, "default", "line two", "LINE 2")
+    expect(good.ok).toBe(true)
+    expect(store.readNote(sid, "default")).toBe("line one\nLINE 2\nline three\n")
   })
 })
 
