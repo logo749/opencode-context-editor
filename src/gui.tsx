@@ -81,8 +81,11 @@ const noteChip = (active: boolean) => ({
   ...(active ? { background: "rgba(91,157,217,.25)", "border-color": "#5b9dd9" } : {}),
 })
 
-function StudioView(props: { session: PanelProps["session"] }) {
+function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   const ctx = usePlugin()
+  // The panel lists two parallel tabs (editor / notes); one mounted view switches
+  // between them so state and the 2s poll are shared, not duplicated.
+  const isNotes = () => props.tab === "notes"
   const [state, setState] = createSignal<State | undefined>()
   const [excluded, setExcluded] = createSignal<string[]>([])
   const [disabled, setDisabled] = createSignal<string[]>([])
@@ -311,6 +314,44 @@ function StudioView(props: { session: PanelProps["session"] }) {
     return [...head, ...lines].join("\n")
   }
 
+  // Notes tab body: a standalone card (the editor tab no longer embeds notes).
+  const notesCard = (s: () => State) => (
+    <div style={card}>
+      <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+        <span style={sectionTitle}>{ctx.t("note.title")}</span>
+        <span style={{ ...muted, "margin-left": "auto" }}>{(s().notes ?? []).length}</span>
+      </div>
+      <label style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+        <input type="checkbox" checked={noteEnabled()} onChange={(e) => toggleNoteEnabled(e.currentTarget.checked)} />
+        <span>{ctx.t("note.enabled")}</span>
+        <span style={{ ...muted, "margin-left": "auto" }}>{noteSave() === "saving" ? ctx.t("note.saving") : noteSave() === "saved" ? ctx.t("note.autosaved") : ""}</span>
+      </label>
+      <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "align-items": "center" }}>
+        <For each={s().notes ?? []}>
+          {(n) => (
+            <button style={noteChip(n.name === selectedNote())} onClick={() => void selectNote(n.name)}>{n.name}</button>
+          )}
+        </For>
+        <Show when={!creating()} fallback={
+          <input value={newName()} onInput={(e) => setNewName(e.currentTarget.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void createNote(); if (e.key === "Escape") { setCreating(false); setNewName("") } }}
+            placeholder={ctx.t("note.namePlaceholder")} autofocus
+            style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "10px", padding: "1px 8px", width: "120px" }} />
+        }>
+          <button style={noteChip(false)} onClick={() => setCreating(true)}>＋ {ctx.t("note.new")}</button>
+        </Show>
+      </div>
+      <Show when={selectedNote()} fallback={<div style={muted}>{ctx.t("note.none")}</div>}>
+        <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={12} placeholder={ctx.t("note.placeholder")}
+          style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box" }} />
+        <div style={{ ...muted, "font-size": "10px", "word-break": "break-all", display: "flex", gap: "6px", "align-items": "center" }}>
+          <span style={{ flex: "1" }}>{noteText().length} chars · {(s().notes ?? []).find((n) => n.name === selectedNote())?.path ?? ""}</span>
+          <button style={linkBtn} onClick={() => void removeNote()}>{ctx.t("note.delete")}</button>
+        </div>
+      </Show>
+    </div>
+  )
+
   return (
     <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "10px", "font-size": "12px", height: "100%", overflow: "auto" }}>
       {/* Status header: no buttons, glanceable. */}
@@ -328,6 +369,9 @@ function StudioView(props: { session: PanelProps["session"] }) {
       <Show when={state()} fallback={<div style={muted}>{ctx.t("waiting")}</div>}>
         {(s) => (
           <>
+            <Show when={isNotes()}>{notesCard(s)}</Show>
+            <Show when={!isNotes()}>{(
+              <>
             {/* magpie-style context composition + evolution trend. */}
             <Show when={s().composition}>
               {(comp) => (
@@ -448,37 +492,6 @@ function StudioView(props: { session: PanelProps["session"] }) {
                 <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("options")}</summary>
                 <textarea value={optionsText()} onInput={(e) => { setOptionsText(e.currentTarget.value); setDirty(true) }} rows={4}
                   style={{ "font-family": "monospace", "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
-              </details>
-              <details>
-                <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("note.title")} · {(s().notes ?? []).length}</summary>
-                <label style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px" }}>
-                  <input type="checkbox" checked={noteEnabled()} onChange={(e) => toggleNoteEnabled(e.currentTarget.checked)} />
-                  <span>{ctx.t("note.enabled")}</span>
-                  <span style={{ ...muted, "margin-left": "auto" }}>{noteSave() === "saving" ? ctx.t("note.saving") : noteSave() === "saved" ? ctx.t("note.autosaved") : ""}</span>
-                </label>
-                <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin-top": "4px", "align-items": "center" }}>
-                  <For each={s().notes ?? []}>
-                    {(n) => (
-                      <button style={noteChip(n.name === selectedNote())} onClick={() => void selectNote(n.name)}>{n.name}</button>
-                    )}
-                  </For>
-                  <Show when={!creating()} fallback={
-                    <input value={newName()} onInput={(e) => setNewName(e.currentTarget.value)}
-                      onKeyDown={(e) => { if (e.key === "Enter") void createNote(); if (e.key === "Escape") { setCreating(false); setNewName("") } }}
-                      placeholder={ctx.t("note.namePlaceholder")} autofocus
-                      style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "10px", padding: "1px 8px", width: "120px" }} />
-                  }>
-                    <button style={noteChip(false)} onClick={() => setCreating(true)}>＋ {ctx.t("note.new")}</button>
-                  </Show>
-                </div>
-                <Show when={selectedNote()} fallback={<div style={{ ...muted, "margin-top": "4px" }}>{ctx.t("note.none")}</div>}>
-                  <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={5} placeholder={ctx.t("note.placeholder")}
-                    style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box", "margin-top": "4px" }} />
-                  <div style={{ ...muted, "font-size": "10px", "word-break": "break-all", display: "flex", gap: "6px", "align-items": "center" }}>
-                    <span style={{ flex: "1" }}>{noteText().length} chars · {(s().notes ?? []).find((n) => n.name === selectedNote())?.path ?? ""}</span>
-                    <button style={linkBtn} onClick={() => void removeNote()}>{ctx.t("note.delete")}</button>
-                  </div>
-                </Show>
               </details>
               {/* Action bar appears only when there is something to commit. */}
               <Show when={dirty()}>
@@ -610,6 +623,8 @@ function StudioView(props: { session: PanelProps["session"] }) {
                 </div>
               </Show>
             </details>
+              </>
+            )}</Show>
           </>
         )}
       </Show>
@@ -621,6 +636,7 @@ export default Plugin.define({
   i18n: {
     en: {
       "panel.title": "Context Editor",
+      "panel.notes": "Notes",
       "status.captured": "Captured", "status.requests": "requests", "status.waiting": "Waiting for the first model call…",
       banner: "Edits affect only what is sent to the model. Session history is never rewritten.",
       "sec.next": "Next request", "sec.history": "Request history", "sec.diag": "Diagnostics",
@@ -642,6 +658,7 @@ export default Plugin.define({
     },
     zh: {
       "panel.title": "上下文编辑器",
+      "panel.notes": "会话笔记",
       "status.captured": "已捕获", "status.requests": "次请求", "status.waiting": "等待首次模型调用…",
       banner: "编辑仅影响发送给模型的内容，不改写会话历史。",
       "sec.next": "下次发送", "sec.history": "请求历史", "sec.diag": "诊断",
@@ -663,18 +680,26 @@ export default Plugin.define({
     },
   },
   setup(ctx) {
-    const tab: PanelTab = {
+    // Two parallel side tabs. Constant objects so the host keeps their identity
+    // (and label render) across session switches.
+    const editorTab: PanelTab = {
       id: "main",
       get title() { return ctx.t("panel.title") },
       pinned: true,
       closable: false,
       fallback: true,
     }
+    const notesTab: PanelTab = {
+      id: "notes",
+      get title() { return ctx.t("panel.notes") },
+      pinned: true,
+      closable: false,
+    }
     ctx.add(Panel, {
       id: "editor",
       region: "side",
-      list: () => [tab],
-      render: (props) => <StudioView session={props.session} />,
+      list: () => [editorTab, notesTab],
+      render: (props) => <StudioView session={props.session} tab={props.tab.id} />,
     })
   },
 })
