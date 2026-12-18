@@ -178,6 +178,29 @@ export const ContextEditor = Rpc.define({
         },
       },
     },
+    /** "What you see is what you send": re-serialize the EFFECTIVE semantic into the
+     *  provider format and byte-compare against the captured outbound body. */
+    compareWire: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, requestID: str },
+        required: ["sessionID", "requestID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { compare: obj },
+        required: ["compare"],
+      },
+      errors: {
+        not_found: {
+          type: "object",
+          properties: { requestID: str },
+          required: ["requestID"],
+          additionalProperties: false,
+        },
+      },
+    },
     /** Live diagnostic log + capture debug snapshot, for locating capture issues in the panel. */
     getLogs: {
       input: { type: "object", properties: {}, additionalProperties: false },
