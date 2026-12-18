@@ -1,6 +1,7 @@
 import { Plugin, Panel, usePlugin, type PanelTab, type PanelProps } from "@opencode/plugin/gui"
 import { createSignal, createEffect, onCleanup, For, Show } from "solid-js"
 import { ContextEditor } from "./rpc.js"
+import { renderMarkdown, MD_CSS } from "./markdown.js"
 
 interface Turn { key: string; preview: string; tokens: number; parts: number; dropped: boolean; current: boolean }
 interface Tool { name: string; description: string; disabled: boolean }
@@ -105,6 +106,10 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   const [noteEnabled, setNoteEnabled] = createSignal(true)
   const [noteEditing, setNoteEditing] = createSignal(false)
   const [noteSave, setNoteSave] = createSignal<"idle" | "saving" | "saved">("idle")
+  // Note box: rendered Markdown preview by default; one link flips to raw edit.
+  const [noteView, setNoteView] = createSignal<"preview" | "edit">("preview")
+  const [renaming, setRenaming] = createSignal(false)
+  const [renameText, setRenameText] = createSignal("")
   // Controlled open-state so 2s polling (which rebuilds For rows) never collapses
   // folds the user expanded.
   const [openRows, setOpenRows] = createSignal<Set<string>>(new Set())
@@ -154,7 +159,7 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   }
   createEffect(() => {
     void props.session.id; void serverID()
-    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote(""); setOpenRows(new Set<string>()); setOpenSys(new Set<string>())
+    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote(""); setOpenRows(new Set<string>()); setOpenSys(new Set<string>()); setRenaming(false); setRenameText(""); setNoteView("preview")
     if (noteTimer) { clearTimeout(noteTimer); noteTimer = undefined }
     void load()
   })
@@ -291,6 +296,26 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
       await load()
     } catch (e) { setError(fmtErr(e)) }
   }
+  const commitRename = async () => {
+    const from = selectedNote()
+    const to = renameText().trim()
+    setRenaming(false); setRenameText("")
+    if (!from || !to || to === from) return
+    // Flush any pending debounce to the OLD name first so it isn't recreated.
+    if (noteTimer) {
+      clearTimeout(noteTimer); noteTimer = undefined
+      try { await api().setNote({ sessionID: props.session.id, name: from, text: noteText() }) } catch (e) { setError(fmtErr(e)) }
+    }
+    try {
+      const r = (await api().renameNote({ sessionID: props.session.id, from, to })) as any
+      if (!r.ok) { setError(r.error ?? "rename failed"); return }
+      setError("")
+      await load()
+      setSelectedNote(r.name)
+      const cur = (state()?.notes ?? []).find((n) => n.name === r.name)
+      setNoteText(cur?.text ?? ""); setNoteEnabled(cur?.enabled ?? true)
+    } catch (e) { setError(fmtErr(e)) }
+  }
 
   const filteredRequests = () => {
     const s = state()
@@ -314,9 +339,10 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
     return [...head, ...lines].join("\n")
   }
 
-  // Notes tab body: a standalone card (the editor tab no longer embeds notes).
+  // Notes tab body: a standalone card that stretches to fill the remaining panel
+  // height; the note box (preview or editor) flexes inside it.
   const notesCard = (s: () => State) => (
-    <div style={card}>
+    <div style={{ ...card, flex: "1", "min-height": "0" }}>
       <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
         <span style={sectionTitle}>{ctx.t("note.title")}</span>
         <span style={{ ...muted, "margin-left": "auto" }}>{(s().notes ?? []).length}</span>
@@ -340,20 +366,38 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
         }>
           <button style={noteChip(false)} onClick={() => setCreating(true)}>＋ {ctx.t("note.new")}</button>
         </Show>
+        <Show when={renaming()}>
+          <input value={renameText()} onInput={(e) => setRenameText(e.currentTarget.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void commitRename(); if (e.key === "Escape") { setRenaming(false); setRenameText("") } }}
+            placeholder={ctx.t("note.renamePlaceholder")} autofocus
+            style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "10px", padding: "1px 8px", width: "120px" }} />
+        </Show>
       </div>
       <Show when={selectedNote()} fallback={<div style={muted}>{ctx.t("note.none")}</div>}>
-        <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} rows={12} placeholder={ctx.t("note.placeholder")}
-          style={{ "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box" }} />
-        <div style={{ ...muted, "font-size": "10px", "word-break": "break-all", display: "flex", gap: "6px", "align-items": "center" }}>
-          <span style={{ flex: "1" }}>{noteText().length} chars · {(s().notes ?? []).find((n) => n.name === selectedNote())?.path ?? ""}</span>
+        <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+          <button style={linkBtn} onClick={() => setNoteView(noteView() === "edit" ? "preview" : "edit")}>
+            {noteView() === "edit" ? ctx.t("note.preview") : ctx.t("note.edit")}
+          </button>
+          <button style={linkBtn} onClick={() => { setRenaming(true); setRenameText(selectedNote()) }}>{ctx.t("note.rename")}</button>
+          <span style={{ ...muted, "font-size": "10px", flex: "1", "word-break": "break-all" }}>
+            {noteText().length} chars · {(s().notes ?? []).find((n) => n.name === selectedNote())?.path ?? ""}
+          </span>
           <button style={linkBtn} onClick={() => void removeNote()}>{ctx.t("note.delete")}</button>
         </div>
+        <Show when={noteView() === "edit"} fallback={
+          <div class="ce-md" innerHTML={renderMarkdown(noteText())}
+            style={{ flex: "1", "min-height": "0", overflow: "auto", border, "border-radius": "6px", padding: "8px", "font-size": "12px" }} />
+        }>
+          <textarea value={noteText()} onInput={(e) => onNoteInput(e.currentTarget.value)} placeholder={ctx.t("note.placeholder")}
+            style={{ flex: "1", "min-height": "0", resize: "none", "font-family": "monospace", "font-size": "12px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "6px", width: "100%", "box-sizing": "border-box" }} />
+        </Show>
       </Show>
     </div>
   )
 
   return (
-    <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "10px", "font-size": "12px", height: "100%", overflow: "auto" }}>
+    <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "10px", "font-size": "12px", height: "100%", "box-sizing": "border-box", overflow: isNotes() ? "hidden" : "auto" }}>
+      <style>{MD_CSS}</style>
       {/* Status header: no buttons, glanceable. */}
       <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
         <span style={{ width: "8px", height: "8px", "border-radius": "50%", background: state()?.captured ? "#4caf7d" : "#e5a534", "flex-shrink": "0" }} />
@@ -648,6 +692,7 @@ export default Plugin.define({
       "note.title": "Session notes", "note.emptytag": "empty", "note.enabled": "Auto-inject into every request",
       "note.saving": "saving…", "note.autosaved": "auto-saved", "note.placeholder": "Write a note for this session…",
       "note.new": "new", "note.namePlaceholder": "note name…", "note.delete": "delete", "note.none": "No notes yet. Create one with ＋ new.",
+      "note.edit": "edit", "note.preview": "preview", "note.rename": "rename", "note.renamePlaceholder": "new name…",
       "req.search": "Search model / kind / agent…", "req.empty": "No requests captured yet. Send a message to trigger a model call.",
       "req.truncated": "truncated", "req.loadfull": "Load full", "req.copy": "Copy", "req.copied": "Copied",
       "req.system": "System prompt", "req.messages": "Messages", "req.tools": "Tools", "req.options": "Options",
@@ -670,6 +715,7 @@ export default Plugin.define({
       "note.title": "会话笔记", "note.emptytag": "空", "note.enabled": "自动注入每次请求",
       "note.saving": "保存中…", "note.autosaved": "已自动保存", "note.placeholder": "为当前会话写点笔记…",
       "note.new": "新建", "note.namePlaceholder": "笔记名…", "note.delete": "删除", "note.none": "还没有笔记。点 ＋新建 创建一个。",
+      "note.edit": "编辑", "note.preview": "预览", "note.rename": "重命名", "note.renamePlaceholder": "新名字…",
       "req.search": "搜索模型 / 类型 / agent…", "req.empty": "尚未捕获到请求。发送一条消息触发模型调用。",
       "req.truncated": "截断", "req.loadfull": "加载完整", "req.copy": "复制", "req.copied": "已复制",
       "req.system": "System 提示", "req.messages": "消息", "req.tools": "工具", "req.options": "参数",
