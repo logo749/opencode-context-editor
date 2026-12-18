@@ -15,6 +15,7 @@ import {
   type SemanticMessage,
 } from "./policy.js"
 import { decode, detectFormat, roundTripOk, estimateTokens } from "./ir.js"
+import { compareWire } from "./predict.js"
 import * as store from "./store.js"
 
 const PLUGIN_ID = "context-editor"
@@ -407,6 +408,44 @@ export default Plugin.define({
             tools: a.tools, options: a.options, bytes: a.bytes,
           } as unknown as Record<string, unknown>,
         }
+      },
+
+      compareWire: async (input, context) => {
+        const { sessionID, requestID } = input as { sessionID: string; requestID: string }
+        const a = store.readRequests(sessionID).find((r): r is store.AssembledRec => r.type === "assembled" && r.requestID === requestID)
+        if (!a) {
+          log("warn", "rpc.compareWire", sessionID, `not_found requestID=${requestID}`)
+          return context.error("not_found", "Record not found", { requestID })
+        }
+        const policy = await loadPolicy(sessionID)
+        const system = store.readSystem(sessionID, a.systemHash)
+        const messages = store.readMessages(sessionID, a.messageHashes) as SemanticMessage[]
+        const clone: SemanticContext = {
+          system: [],
+          messages: structuredClone(messages) as SemanticMessage[],
+          tools: Object.fromEntries(a.tools.map((t) => [t.name, { description: t.description, input: (t as any).schema ?? {} }])),
+          options: {},
+        }
+        const effMessages = applyPolicy(clone, policy).messages
+        const effTools = a.tools.filter((t) => !policy.disabledTools.includes(t.name))
+        const w = store.readRequests(sessionID).filter((r): r is store.HttpRec => r.type === "http" && r.assembledID === requestID).pop()
+        if (!w) {
+          return {
+            compare: {
+              match: false, supported: false, format: "unknown", predictedBytes: 0, actualBytes: 0,
+              truncated: false, diffs: [], counts: { onlyPredicted: 0, onlyActual: 0, changed: 0, content: 0, wrapper: 0 }, hasWire: false,
+            } as unknown as Record<string, unknown>,
+          }
+        }
+        const { body, truncated } = store.readBody(sessionID, w.bodyHash, w.bodyEncoding, store.FULL_BYTES)
+        const result = compareWire(
+          w.format as any,
+          { system, messages: effMessages, tools: effTools, options: { ...a.options, ...policy.options }, model: a.model },
+          body,
+          truncated,
+        )
+        log("info", "rpc.compareWire", sessionID, `requestID=${requestID} match=${result.match} content=${result.counts.content} wrapper=${result.counts.wrapper}`)
+        return { compare: { ...result, hasWire: true } as unknown as Record<string, unknown> }
       },
 
       getLogs: async () => {
