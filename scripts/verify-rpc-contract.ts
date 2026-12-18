@@ -6,6 +6,7 @@
 import * as store from "../src/store.js"
 import plugin from "../src/index.js"
 import { ContextEditor } from "../src/rpc.js"
+import { semanticToWire } from "../src/predict.js"
 
 type Schema = any
 function validate(schema: Schema, value: any, path: string, errs: string[]): void {
@@ -109,4 +110,39 @@ if (!after.tools.some((t: any) => t.schema && typeof t.schema === "object"))
 const httpMeta = after.requests.find((r: any) => r.type === "http")
 if (!httpMeta || httpMeta.assembledID !== "ra") fail("effective policy", ["expected http meta assembledID=ra"])
 console.log(`PASS effective policy: composition ${before.composition.total} -> ${after.composition.total}, schema + assembledID passthrough`)
+
+// Case D: compareWire — predicted(effective semantic) vs captured body byte-compare,
+// and the comparison must track the CURRENT policy (effective view), not the snapshot.
+const sid3 = "ses_contract_compare"
+const sh3 = store.writeSystem(sid3, [{ text: "sys" }])
+const mh3 = store.writeMessages(sid3, [
+  { id: "u1", role: "user", content: [{ type: "text", text: "question one" }] },
+  { id: "a1", role: "assistant", content: [{ type: "text", text: "answer one" }] },
+  { id: "u2", role: "user", content: [{ type: "text", text: "question two" }] },
+])
+const tools3 = [{ name: "read", description: "read", schema: { type: "object" } }]
+store.recordAssembled(sid3, {
+  requestID: "rc", at: Date.now(), kind: "context", model: "claude-x", agent: "build",
+  tools: tools3, systemHash: sh3, messageHashes: mh3, bytes: 100, options: {},
+})
+const sem3 = { system: store.readSystem(sid3, sh3), messages: store.readMessages(sid3, mh3), tools: tools3, options: {}, model: "claude-x" }
+const body3 = semanticToWire("anthropic", sem3 as any)
+const bh3 = store.writeBody(sid3, Buffer.from(JSON.stringify(body3)), "")
+store.recordHttp(sid3, {
+  requestID: "wc", assembledID: "rc", at: Date.now(), kind: "primary", url: "https://x/v1/messages",
+  model: "claude-x", format: "anthropic", lossless: true, bodyEncoding: "", contentType: "application/json",
+  wireBytes: JSON.stringify(body3).length, bodyHash: bh3.hash, headers: {}, truncated: false,
+  summary: { systemBlocks: 1, messages: 3, tools: 1, tokens: 10 },
+})
+const cmpSchema = (ContextEditor as any).methods.compareWire.output
+const cmpBefore = (await handlers.compareWire({ sessionID: sid3, requestID: "rc" })).compare
+const ed0: string[] = []
+validate(cmpSchema, { compare: cmpBefore }, "compare", ed0)
+if (ed0.length) fail("compare schema", ed0)
+if (!cmpBefore.match) fail("compare match", ["expected match=true when captured body equals predicted effective semantic"])
+await handlers.setPolicy({ sessionID: sid3, excludedTurns: ["u1"], disabledTools: [], options: {} })
+const cmpAfter = (await handlers.compareWire({ sessionID: sid3, requestID: "rc" })).compare
+if (cmpAfter.match) fail("compare effective", ["expected match=false after excluding a turn (effective view differs from captured body)"])
+if (!(cmpAfter.counts.content > 0)) fail("compare effective", ["expected content diffs after policy change"])
+console.log(`PASS compare: match=${cmpBefore.match} -> after-policy match=${cmpAfter.match} content=${cmpAfter.counts.content}`)
 console.log("RPC contract OK")
