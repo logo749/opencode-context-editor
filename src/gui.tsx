@@ -1,11 +1,11 @@
 import { Plugin, Panel, usePlugin, type PanelTab, type PanelProps } from "@opencode/plugin/gui"
-import { createSignal, createEffect, onCleanup, For, Show } from "solid-js"
+import { createSignal, createEffect, onCleanup, untrack, For, Show } from "solid-js"
 import { ContextEditor } from "./rpc.js"
 import { renderMarkdown, MD_CSS } from "./markdown.js"
 
 interface Turn { key: string; preview: string; tokens: number; parts: number; dropped: boolean; current: boolean }
-interface Tool { name: string; description: string; disabled: boolean }
-interface RequestMeta { requestID: string; at: number; type: "assembled" | "http" | "compaction"; kind: string; model: string; agent: string; messages: number; tools: number; bytes: number; body: boolean; truncated: boolean; format?: string }
+interface Tool { name: string; description: string; disabled: boolean; schema?: unknown }
+interface RequestMeta { requestID: string; at: number; type: "assembled" | "http" | "compaction"; kind: string; model: string; agent: string; messages: number; tools: number; bytes: number; body: boolean; truncated: boolean; format?: string; assembledID?: string }
 interface Comp { system: number; tools: number; history: number; toolResults: number; total: number }
 interface TrendPoint { requestID: string; at: number; kind: string; comp: Comp | null; bloat: boolean; compaction: boolean }
 interface State {
@@ -76,6 +76,24 @@ const COMP_LABEL: Record<string, string> = { system: "System", tools: "Tools", h
 const ROLE_KEYS = ["system", "user", "assistant", "tool"] as const
 const estTok = (s: string) => Math.ceil(s.length / 4)
 const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`)
+// Readable rendering of semantic message parts: tool calls/results get a name +
+// payload instead of a blank summary; text goes through the markdown renderer.
+const partName = (p: any) => String(p.name ?? p.toolName ?? p.tool ?? "tool")
+const partOutput = (p: any): string => {
+  const r = p.result ?? p.output ?? p.state?.output
+  return typeof r === "string" ? r : r === undefined ? "" : JSON.stringify(r)
+}
+const partInput = (p: any) => p.input ?? p.state?.input ?? p.args ?? p.arguments
+const isToolResult = (p: any) => p.type === "tool-result" || p.type === "tool_result" || (p.type === "tool" && (p.result !== undefined || p.output !== undefined || p.state?.output !== undefined))
+const isToolCall = (p: any) => p.type === "tool-call" || p.type === "tool_use" || (p.type === "tool" && !isToolResult(p))
+const msgSummary = (m: any): string => {
+  const parts = Array.isArray(m.content) ? m.content : []
+  const txt = parts.filter((p: any) => p.type === "text").map((p: any) => p.text ?? "").join(" ")
+  if (txt.trim()) return txt.slice(0, 60)
+  const tp = parts.find((p: any) => isToolCall(p) || isToolResult(p))
+  if (tp) return isToolResult(tp) ? `${partName(tp)} → ${partOutput(tp).slice(0, 40)}` : `${partName(tp)}(${JSON.stringify(partInput(tp) ?? {}).slice(0, 40)})`
+  return parts.map((p: any) => p.type).join(",") || "(empty)"
+}
 const maxTrend = (s: State) => Math.max(1, ...(s.trend ?? []).map((t) => t.comp?.total ?? 0))
 const noteChip = (active: boolean) => ({
   ...btn, padding: "1px 8px", "border-radius": "10px", "font-size": "11px",
@@ -96,8 +114,11 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   const [logs, setLogs] = createSignal<any[]>([])
   const [debug, setDebug] = createSignal<any>(null)
   const [copied, setCopied] = createSignal("")
-  const [search, setSearch] = createSignal("")
-  const [details, setDetails] = createSignal<Record<string, any>>({})
+  // Unified "latest complete request": one assembled record + its linked wire
+  // snapshot, rendered readably. Navigation via trend bars / prev / next.
+  const [selectedReq, setSelectedReq] = createSignal("")
+  const [reqData, setReqData] = createSignal<{ record: any; wire: any } | undefined>()
+  let reqLoading = false
   // Notes: several named files per session; edited inline, auto-saved (no save button).
   const [selectedNote, setSelectedNote] = createSignal("")
   const [newName, setNewName] = createSignal("")
@@ -112,7 +133,6 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   const [renameText, setRenameText] = createSignal("")
   // Controlled open-state so 2s polling (which rebuilds For rows) never collapses
   // folds the user expanded.
-  const [openRows, setOpenRows] = createSignal<Set<string>>(new Set())
   const [openSys, setOpenSys] = createSignal<Set<string>>(new Set())
   // magpie-style role filter for the per-turn message inspector (empty = all).
   const [roleFilter, setRoleFilter] = createSignal<Set<string>>(new Set())
@@ -150,6 +170,8 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
         setNoteText(cur?.text ?? "")
         setNoteEnabled(cur?.enabled ?? true)
       }
+      const asm = (s.requests ?? []).filter((r) => r.type === "assembled")
+      if (!asm.some((r) => r.requestID === selectedReq())) setSelectedReq(asm.length ? asm[asm.length - 1].requestID : "")
       setError("")
     } catch (e) {
       setError(fmtErr(e))
@@ -159,7 +181,7 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
   }
   createEffect(() => {
     void props.session.id; void serverID()
-    setState(undefined); setDetails({}); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote(""); setOpenRows(new Set<string>()); setOpenSys(new Set<string>()); setRenaming(false); setRenameText(""); setNoteView("preview")
+    setState(undefined); setReqData(undefined); setSelectedReq(""); setDirty(false); setNoteEditing(false); setNoteSave("idle"); setCreating(false); setNewName(""); setSelectedNote(""); setOpenSys(new Set<string>()); setRenaming(false); setRenameText(""); setNoteView("preview")
     if (noteTimer) { clearTimeout(noteTimer); noteTimer = undefined }
     void load()
   })
@@ -198,22 +220,42 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
     }
   }
 
-  const openDetail = async (r: RequestMeta) => {
-    if (details()[r.requestID]) return
+  // Fetch one unified request: the assembled semantic record plus the wire
+  // snapshot linked to it via assembledID (may be absent for streaming providers).
+  const loadUnified = async (id: string, reqs: RequestMeta[]) => {
+    if (reqLoading) return
+    reqLoading = true
     try {
-      let data: any
-      if (r.type === "http") data = ((await api().getWire({ sessionID: props.session.id, wireID: r.requestID })) as any).snapshot
-      else if (r.type === "assembled") data = ((await api().getRecord({ sessionID: props.session.id, requestID: r.requestID })) as any).record
-      else data = { requestID: r.requestID, at: r.at, kind: r.kind }
-      setDetails((m) => ({ ...m, [r.requestID]: data }))
+      const record = ((await api().getRecord({ sessionID: props.session.id, requestID: id })) as any).record
+      const link = reqs.find((r) => r.type === "http" && r.assembledID === id)
+      let wire: any
+      if (link) wire = ((await api().getWire({ sessionID: props.session.id, wireID: link.requestID })) as any).snapshot
+      setReqData({ record, wire })
       setError("")
     } catch (e) { setError(fmtErr(e)) }
+    finally { reqLoading = false }
   }
-  const loadFull = async (id: string) => {
+  createEffect(() => {
+    const id = selectedReq()
+    if (!id) { setReqData(undefined); return }
+    const reqs = untrack(() => state()?.requests ?? [])
+    void loadUnified(id, reqs)
+  })
+  const loadFullWire = async () => {
+    const cur = reqData()
+    const link = (state()?.requests ?? []).find((r) => r.type === "http" && r.assembledID === selectedReq())
+    if (!cur || !link) return
     try {
-      const snap = ((await api().getWire({ sessionID: props.session.id, wireID: id, maxBytes: FULL_BYTES })) as any).snapshot
-      setDetails((m) => ({ ...m, [id]: snap }))
+      const snap = ((await api().getWire({ sessionID: props.session.id, wireID: link.requestID, maxBytes: FULL_BYTES })) as any).snapshot
+      setReqData({ ...cur, wire: snap })
     } catch (e) { setError(fmtErr(e)) }
+  }
+  const assembledReqs = () => (state()?.requests ?? []).filter((r) => r.type === "assembled")
+  const reqIndex = () => assembledReqs().findIndex((r) => r.requestID === selectedReq())
+  const stepReq = (d: number) => {
+    const list = assembledReqs()
+    const i = reqIndex() + d
+    if (i >= 0 && i < list.length) setSelectedReq(list[i].requestID)
   }
 
   const toggleTurn = (t: Turn) => {
@@ -317,12 +359,6 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
     } catch (e) { setError(fmtErr(e)) }
   }
 
-  const filteredRequests = () => {
-    const s = state()
-    if (!s) return []
-    const q = search().trim().toLowerCase()
-    return [...s.requests].reverse().filter((r) => !q || [r.model, r.kind, r.agent, r.requestID, r.format ?? ""].join(" ").toLowerCase().includes(q))
-  }
   const isExcluded = (t: Turn) => excluded().includes(t.key) && !t.current
   const isDisabled = (t: Tool) => disabled().includes(t.name)
 
@@ -454,7 +490,7 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
                         {(p) => (
                           <div
                             title={p.compaction ? "✂ compaction" : `${p.comp?.total ?? 0}t${p.bloat ? " ⚡ bloat" : ""}`}
-                            onClick={() => { if (!p.compaction) { const r = s().requests.find((x) => x.requestID === p.requestID); if (r) { void openDetail(r); setOpenRows((prev) => new Set(prev).add(p.requestID)) } } }}
+                            onClick={() => { if (!p.compaction) setSelectedReq(p.requestID) }}
                             style={{ flex: "1", "min-width": "6px", height: "100%", display: "flex", "flex-direction": "column", "justify-content": "flex-end", cursor: p.compaction ? "default" : "pointer", position: "relative" }}>
                             <Show when={p.compaction || p.bloat}>
                               <span style={{ position: "absolute", top: "-2px", left: "0", "font-size": "9px", "line-height": "1" }}>{p.compaction ? "✂" : "⚡"}</span>
@@ -552,89 +588,126 @@ function StudioView(props: { session: PanelProps["session"]; tab?: string }) {
               </Show>
             </div>
 
-            {/* Section 2: request history, each row expands inline. */}
-            <details open>
-              <summary style={{ cursor: "pointer", ...sectionTitle }}>{ctx.t("sec.history")} · {s().requests.length}</summary>
-              <input value={search()} onInput={(e) => setSearch(e.currentTarget.value)} placeholder={ctx.t("req.search")}
-                style={{ "font-size": "11px", background: "transparent", color: "inherit", border, "border-radius": "6px", padding: "4px 8px", width: "100%", "box-sizing": "border-box", margin: "6px 0" }} />
-              <Show when={filteredRequests().length} fallback={<div style={muted}>{ctx.t("req.empty")}</div>}>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                  <For each={filteredRequests()}>
-                    {(r) => (
-                      <details style={{ border, "border-radius": "6px" }}
-                        open={openRows().has(r.requestID)}
-                        onToggle={(e) => { const o = e.currentTarget.open; setOpenRows((prev) => { const n = new Set(prev); if (o) n.add(r.requestID); else n.delete(r.requestID); return n }); if (o) void openDetail(r) }}>
-                        <summary style={{ cursor: "pointer", display: "flex", gap: "8px", "align-items": "center", padding: "4px 8px", "list-style": "none" }}>
-                          <span style={muted}>{new Date(r.at).toLocaleTimeString()}</span>
-                          <span style={badge(kindTone(r.kind))}>{r.kind}</span>
-                          <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap", flex: "1" }}>{r.model || r.agent || "—"}</span>
-                          <span style={muted}>{r.messages}m</span>
-                          <span style={muted}>{fmtBytes(r.bytes)}</span>
-                          <Show when={r.truncated}><span style={badge("#e5a534")}>{ctx.t("req.truncated")}</span></Show>
-                        </summary>
-                        <Show when={details()[r.requestID]}>
-                          {(d) => (
-                            <div style={{ padding: "6px 8px", "border-top": border, display: "flex", "flex-direction": "column", gap: "6px" }}>
-                              <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-                                <button style={btn} onClick={() => void copyText(r.requestID, JSON.stringify(d(), null, 2))}>{ctx.t("req.copy")}</button>
-                                <Show when={copied() === r.requestID}><span style={{ color: "#4caf7d" }}>{ctx.t("req.copied")}</span></Show>
-                                <Show when={r.type === "http" && d().truncated}>
-                                  <button style={{ ...btn, "border-color": "#e5a534", "margin-left": "auto" }} onClick={() => void loadFull(r.requestID)}>{ctx.t("req.loadfull")}</button>
+            {/* Section 2: ONE unified latest complete request, rendered readably. */}
+            <div style={card}>
+              <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                <span style={sectionTitle}>{ctx.t("req.latest")}</span>
+                <span style={muted}>{reqIndex() + 1}/{assembledReqs().length}</span>
+                <span style={{ ...muted, "margin-left": "auto", display: "flex", gap: "6px", "align-items": "center" }}>
+                  <button style={linkBtn} disabled={reqIndex() <= 0} onClick={() => stepReq(-1)}>{ctx.t("req.prev")}</button>
+                  <button style={linkBtn} disabled={reqIndex() >= assembledReqs().length - 1} onClick={() => stepReq(1)}>{ctx.t("req.next")}</button>
+                  <button style={linkBtn} onClick={() => { const l = assembledReqs(); if (l.length) setSelectedReq(l[l.length - 1].requestID) }}>{ctx.t("req.jumpLatest")}</button>
+                </span>
+              </div>
+              <Show when={reqData()} fallback={<div style={muted}>{assembledReqs().length ? ctx.t("req.loading") : ctx.t("req.empty")}</div>}>
+                {(d) => (
+                  <>
+                    <div style={{ ...muted, "font-size": "11px", display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+                      <span>{new Date(d().record.at).toLocaleTimeString()}</span>
+                      <span>{d().record.model || "—"}</span>
+                      <Show when={d().record.agent}><span>agent={d().record.agent}</span></Show>
+                      <span>{(d().record.messages ?? []).length}m · {(d().record.tools ?? []).length} tools · {fmtBytes(d().record.bytes ?? 0)}</span>
+                      <Show when={d().wire}><span>wire {fmtBytes(d().wire.wireBytes ?? 0)} · {d().wire.format}</span></Show>
+                    </div>
+                    <details>
+                      <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.system")} · {(d().record.system ?? []).length}</summary>
+                      <For each={d().record.system ?? []}>
+                        {(b: any) => (
+                          <details style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}>
+                            <summary style={{ cursor: "pointer" }}>{(b.text ?? "").slice(0, 60) || "(empty)"} <span style={muted}>{estTok(b.text ?? "")}t</span></summary>
+                            <div class="ce-md" style={{ "max-height": "240px", overflow: "auto" }} innerHTML={renderMarkdown(b.text ?? "")} />
+                          </details>
+                        )}
+                      </For>
+                    </details>
+                    <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                      <span style={sectionTitle}>{ctx.t("req.messages")}</span>
+                      <For each={ROLE_KEYS}>
+                        {(rk) => (
+                          <button style={noteChip(roleFilter().has(rk))} onClick={() => setRoleFilter((prev) => { const n = new Set(prev); if (n.has(rk)) n.delete(rk); else n.add(rk); return n })}>{rk}</button>
+                        )}
+                      </For>
+                    </div>
+                    <For each={(d().record.messages ?? []).filter((m: any) => roleFilter().size === 0 || roleFilter().has(m.role))}>
+                      {(m: any) => (
+                        <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
+                          <summary style={{ cursor: "pointer", display: "flex", gap: "6px", "align-items": "center" }}>
+                            <span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span>
+                            <span style={{ flex: "1", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{msgSummary(m)}</span>
+                            <span style={{ ...muted, "white-space": "nowrap", "font-size": "10px" }}>{estTok(JSON.stringify(m.content))}t</span>
+                          </summary>
+                          <For each={Array.isArray(m.content) ? m.content : []}>
+                            {(p: any) => (
+                              <Show when={p.type === "text"} fallback={
+                                <Show when={isToolCall(p) || isToolResult(p)} fallback={
+                                  <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", "max-height": "160px", overflow: "auto" }}>{JSON.stringify(p, null, 2)}</pre>
+                                }>
+                                  <div style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}>
+                                    <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                                      <span style={badge(isToolResult(p) ? "#e5a534" : "#5b9dd9")}>{isToolResult(p) ? ctx.t("req.toolResult") : ctx.t("req.toolCall")}</span>
+                                      <span style={{ "font-weight": "600" }}>{partName(p)}</span>
+                                    </div>
+                                    <Show when={isToolCall(p)}>
+                                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", "max-height": "160px", overflow: "auto" }}>{JSON.stringify(partInput(p) ?? {}, null, 2)}</pre>
+                                    </Show>
+                                    <Show when={isToolResult(p)}>
+                                      <Show when={typeof (p.result ?? p.output ?? p.state?.output) === "string"} fallback={
+                                        <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", "max-height": "200px", overflow: "auto" }}>{partOutput(p)}</pre>
+                                      }>
+                                        <div class="ce-md" style={{ "max-height": "200px", overflow: "auto" }} innerHTML={renderMarkdown(partOutput(p))} />
+                                      </Show>
+                                    </Show>
+                                  </div>
                                 </Show>
-                              </div>
-                              <Show when={r.type === "http"}>
-                                <div style={muted}>{d().url}</div>
-                                <details><summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.headers")}</summary><pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().headers, null, 2)}</pre></details>
-                                <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", border, "border-radius": "6px", padding: "8px", "max-height": "320px", overflow: "auto" }}>{JSON.stringify(d().body, null, 2)}</pre>
+                              }>
+                                <div class="ce-md" innerHTML={renderMarkdown(p.text ?? "")} />
                               </Show>
-                              <Show when={r.type === "assembled"}>
-                                <div style={{ "font-weight": "600" }}>{ctx.t("req.system")}</div>
-                                <For each={d().system ?? []}>
-                                  {(b: any) => (
-                                    <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                                      <summary style={{ cursor: "pointer" }}>{(b.text ?? "").slice(0, 60) || "(empty)"}</summary>
-                                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{b.text}</pre>
-                                    </details>
-                                  )}
-                                </For>
-                                <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
-                                  <span style={{ "font-weight": "600" }}>{ctx.t("req.messages")}</span>
-                                  <For each={ROLE_KEYS}>
-                                    {(rk) => (
-                                      <button style={noteChip(roleFilter().has(rk))}
-                                        onClick={() => setRoleFilter((prev) => { const n = new Set(prev); if (n.has(rk)) n.delete(rk); else n.add(rk); return n })}>
-                                        {rk}
-                                      </button>
-                                    )}
-                                  </For>
-                                </div>
-                                <For each={(d().messages ?? []).filter((m: any) => roleFilter().size === 0 || roleFilter().has(m.role))}>
-                                  {(m: any) => (
-                                    <details style={{ border, "border-radius": "6px", padding: "4px 8px" }}>
-                                      <summary style={{ cursor: "pointer", display: "flex", gap: "6px", "align-items": "center" }}>
-                                        <span style={badge(kindTone(m.role === "user" ? "context" : m.role === "assistant" ? "http" : "compaction"))}>{m.role}</span>
-                                        <span style={{ flex: "1", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{(Array.isArray(m.content) ? m.content.filter((p: any) => p.type === "text").map((p: any) => p.text).join(" ") : "").slice(0, 60)}</span>
-                                        <span style={{ ...muted, "white-space": "nowrap", "font-size": "10px" }}>{estTok(JSON.stringify(m.content))}t · {JSON.stringify(m.content).length}c · {Math.round((estTok(JSON.stringify(m.content)) / Math.max(1, (d().messages ?? []).reduce((n: number, x: any) => n + estTok(JSON.stringify(x.content)), 0))) * 100)}%</span>
-                                      </summary>
-                                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "max-height": "200px", overflow: "auto" }}>{JSON.stringify(m.content, null, 2)}</pre>
-                                      <button style={linkBtn} onClick={() => void copyText(`msg-${r.requestID}-${m.id ?? ""}`, JSON.stringify(m.content, null, 2))}>{ctx.t("req.copy")}</button>
-                                    </details>
-                                  )}
-                                </For>
-                                <div style={{ "font-weight": "600" }}>{ctx.t("req.tools")}</div>
-                                <div style={muted}>{(d().tools ?? []).map((t: any) => t.name).join(", ") || "(none)"}</div>
-                                <div style={{ "font-weight": "600" }}>{ctx.t("req.options")}</div>
-                                <pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().options, null, 2)}</pre>
-                              </Show>
-                            </div>
-                          )}
+                            )}
+                          </For>
+                          <button style={linkBtn} onClick={() => void copyText(`msg-${selectedReq()}-${m.id ?? ""}`, JSON.stringify(m.content, null, 2))}>{ctx.t("req.copy")}</button>
+                        </details>
+                      )}
+                    </For>
+                    <details>
+                      <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.tools")} · {(d().record.tools ?? []).length}</summary>
+                      <For each={d().record.tools ?? []}>
+                        {(t: any) => (
+                          <details style={{ border, "border-radius": "6px", padding: "4px 8px", "margin-top": "4px" }}>
+                            <summary style={{ cursor: "pointer" }}><span style={{ "font-weight": "600" }}>{t.name}</span> <span style={muted}>{(t.description ?? "").slice(0, 60)}</span></summary>
+                            <div style={{ ...muted, "font-size": "11px" }}>{ctx.t("req.schema")}</div>
+                            <Show when={t.schema !== undefined} fallback={<div style={muted}>{ctx.t("req.noSchema")}</div>}>
+                              <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", "max-height": "200px", overflow: "auto" }}>{JSON.stringify(t.schema, null, 2)}</pre>
+                            </Show>
+                          </details>
+                        )}
+                      </For>
+                    </details>
+                    <details>
+                      <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.options")}</summary>
+                      <pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().record.options ?? {}, null, 2)}</pre>
+                    </details>
+                    <Show when={d().wire}>
+                      <details>
+                        <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.wire")}</summary>
+                        <div style={{ ...muted, "font-size": "11px", "white-space": "pre-wrap" }}>{d().wire.url}{"\n"}format={d().wire.format} · model={d().wire.model} · lossless={String(d().wire.lossless)} · {fmtBytes(d().wire.wireBytes ?? 0)}</div>
+                        <details><summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.headers")}</summary><pre style={{ "white-space": "pre-wrap", "font-size": "11px" }}>{JSON.stringify(d().wire.headers, null, 2)}</pre></details>
+                        <Show when={d().wire.truncated}>
+                          <button style={{ ...btn, "border-color": "#e5a534" }} onClick={() => void loadFullWire()}>{ctx.t("req.loadfull")}</button>
                         </Show>
                       </details>
-                    )}
-                  </For>
-                </div>
+                    </Show>
+                    <details>
+                      <summary style={{ cursor: "pointer", ...muted }}>{ctx.t("req.raw")}</summary>
+                      <div style={{ display: "flex", gap: "6px", "align-items": "center", margin: "4px 0" }}>
+                        <button style={btn} onClick={() => void copyText(selectedReq(), JSON.stringify({ semantic: d().record, wire: d().wire }, null, 2))}>{ctx.t("req.copy")}</button>
+                        <Show when={copied() === selectedReq()}><span style={{ color: "#4caf7d" }}>{ctx.t("req.copied")}</span></Show>
+                      </div>
+                      <pre style={{ "white-space": "pre-wrap", "word-break": "break-word", "font-size": "11px", border, "border-radius": "6px", padding: "8px", "max-height": "320px", overflow: "auto" }}>{JSON.stringify({ semantic: d().record, wire: d().wire }, null, 2)}</pre>
+                    </details>
+                  </>
+                )}
               </Show>
-            </details>
+            </div>
 
             {/* Section 3: diagnostics, collapsed by default. */}
             <details onToggle={(e) => { if (e.currentTarget.open) void fetchLogs() }}>
@@ -697,6 +770,9 @@ export default Plugin.define({
       "req.truncated": "truncated", "req.loadfull": "Load full", "req.copy": "Copy", "req.copied": "Copied",
       "req.system": "System prompt", "req.messages": "Messages", "req.tools": "Tools", "req.options": "Options",
       "req.headers": "Headers (redacted)",
+      "req.latest": "Latest complete request", "req.prev": "prev", "req.next": "next", "req.jumpLatest": "latest",
+      "req.loading": "Loading request…", "req.wire": "Wire details", "req.raw": "Raw JSON",
+      "req.toolCall": "call", "req.toolResult": "result", "req.schema": "Input schema", "req.noSchema": "not recorded",
       "log.copy": "Copy log", "log.copied": "Copied", "log.empty": "No log entries yet.",
       "log.session": "Session", "log.captured": "Captured sessions", "log.server": "Server",
       "log.hint": "No context hook has fired yet. Send a message in this session; captures are written to the per-user store and read back by whichever process answers this panel.",
@@ -720,6 +796,9 @@ export default Plugin.define({
       "req.truncated": "截断", "req.loadfull": "加载完整", "req.copy": "复制", "req.copied": "已复制",
       "req.system": "System 提示", "req.messages": "消息", "req.tools": "工具", "req.options": "参数",
       "req.headers": "请求头（已脱敏）",
+      "req.latest": "最新完整请求", "req.prev": "上一条", "req.next": "下一条", "req.jumpLatest": "回到最新",
+      "req.loading": "加载请求中…", "req.wire": "出站细节", "req.raw": "查看原始 JSON",
+      "req.toolCall": "调用", "req.toolResult": "结果", "req.schema": "参数 schema", "req.noSchema": "未记录",
       "log.copy": "复制日志", "log.copied": "已复制", "log.empty": "暂无日志。",
       "log.session": "会话", "log.captured": "已捕获会话", "log.server": "server",
       "log.hint": "还没有 context 钩子触发。在本会话发一条消息；捕获会写入每用户存储目录，再由应答本面板的进程读回。",
