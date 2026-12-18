@@ -351,6 +351,14 @@ export default Plugin.define({
         return { ok }
       },
 
+      renameNote: async (input) => {
+        const { sessionID, from, to } = input as { sessionID: string; from: string; to: string }
+        const r = store.renameNote(sessionID, from, to)
+        log(r.ok ? "info" : "warn", "rpc.renameNote", sessionID, `from=${from} to=${to} ok=${r.ok}${r.error ? ` error=${r.error}` : ""}`)
+        void emitChanged(sessionID)
+        return { ok: r.ok, name: r.name, ...(r.error ? { error: r.error } : {}) }
+      },
+
       getWire: async (input, context) => {
         const { sessionID, wireID, maxBytes } = input as { sessionID: string; wireID: string; maxBytes?: number }
         const w = store.readRequests(sessionID).find((r): r is store.HttpRec => r.type === "http" && r.requestID === wireID)
