@@ -237,6 +237,23 @@ export function deleteNote(sid: string, name: string): boolean {
     return false
   }
 }
+/** Rename a note file (content preserved). Refuses when the target name already
+ *  exists or the source is missing, so a rename never clobbers another note. */
+export function renameNote(sid: string, from: string, to: string): { ok: boolean; name: string; error?: string } {
+  const src = safeNoteName(from)
+  const dst = safeNoteName(to)
+  if (dst === src) return { ok: true, name: src }
+  if (!existsSync(notePath(sid, src))) return { ok: false, name: src, error: "source note not found" }
+  if (existsSync(notePath(sid, dst))) return { ok: false, name: src, error: `a note named "${dst}" already exists` }
+  const text = readNote(sid, src)
+  writeNote(sid, dst, text)
+  try {
+    unlinkSync(notePath(sid, src))
+  } catch {
+    /* content already copied to dst; leave src if unlink fails */
+  }
+  return { ok: true, name: dst }
+}
 
 export function appendLog(entry: unknown) {
   mkdirSync(STORE_ROOT, { recursive: true })

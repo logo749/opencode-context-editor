@@ -101,6 +101,20 @@ export const ContextEditor = Rpc.define({
         required: ["ok"],
       },
     },
+    /** Rename one named note file (content preserved). ok=false carries error. */
+    renameNote: {
+      input: {
+        type: "object",
+        properties: { sessionID: str, from: str, to: str },
+        required: ["sessionID", "from", "to"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" }, name: str, error: str },
+        required: ["ok", "name"],
+      },
+    },
     /** Replace the session policy. Server validates, heals stale keys, protects the current turn. */
     setPolicy: {
       input: {
